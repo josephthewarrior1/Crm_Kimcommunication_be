@@ -26,6 +26,7 @@ import com.crm.util.ContactPhone;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @RestController
 @RequestMapping("/api/databases")
@@ -96,17 +98,7 @@ public class DatabaseController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Database> allDatabases = databaseRepository.findAll();
-        Set<Long> confirmedFlaggedDatabaseIds = flaggedIdentityRepository.findAll().stream()
-                .filter(flag -> flag.getStatus() == FlagStatus.confirmed)
-                .map(flag -> flag.getDatabase() != null ? flag.getDatabase().getId() : null)
-                .filter(id -> id != null)
-                .collect(Collectors.toSet());
-
-        List<Database> visibleDatabases = allDatabases.stream()
-                .filter(database -> database.getIsActive() == null || database.getIsActive())
-                .filter(database -> !confirmedFlaggedDatabaseIds.contains(database.getId()))
-                .collect(Collectors.toList());
+        List<Database> visibleDatabases = getVisibleDatabases();
 
         long participantCount = visibleDatabases.stream().filter(database ->
                 DatabaseDestination.effective(database.getDatabaseDestination()).includesParticipant()).count();
@@ -116,19 +108,12 @@ public class DatabaseController {
                 .filter(database -> matchesDestination(database, destination)).toList();
         long totalVisible = categoryDatabases.size();
         long cleanCount = categoryDatabases.stream().filter(database -> !isIncompleteForDestination(database, destination)).count();
-        long dirtyCount = categoryDatabases.stream().filter(database -> isIncompleteForDestination(database, destination)).count();
+        long dirtyCount = totalVisible - cleanCount;
 
-        List<Database> filteredDatabases = categoryDatabases.stream()
-                .filter(database -> matchesTab(database, tab, destination))
-                .filter(database -> matchesSearch(database, search))
-                .filter(database -> matchesGroup(database, groupId))
-                .filter(database -> matchesCompany(database, companyId))
-                .filter(database -> matchesBranch(database, branchId))
-                .filter(database -> matchesPositionLevel(database, positionLevel))
-                .filter(database -> matchesIndustry(database, industry))
-                .filter(database -> matchesCity(database, city))
+        List<Database> filteredDatabases = filterDatabases(searchDatabases(categoryDatabases.stream(), search, tab, destination),
+                        groupId, companyId, branchId, positionLevel, industry, city)
                 .sorted(buildComparator(sortBy, sortOrder))
-                .collect(Collectors.toList());
+                .toList();
 
         int safeSize = size == null ? 10 : Math.max(1, Math.min(size, 200));
         int safePage = page == null ? 1 : Math.max(1, page);
@@ -171,7 +156,8 @@ public class DatabaseController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Database> items = filterVisibleDatabases(search, groupId, companyId, branchId, positionLevel, industry, city, tab, destination).stream()
+        List<Database> items = filterDatabases(searchVisibleDatabases(search, tab, destination),
+                        groupId, companyId, branchId, positionLevel, industry, city)
                 .sorted(buildComparator(sortBy, sortOrder))
                 .toList();
 
@@ -198,14 +184,15 @@ public class DatabaseController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Database> groupScopedDatabases = filterVisibleDatabases(search, null, companyId, branchId, positionLevel, industry, city, tab, destination);
-        List<Database> companyScopedDatabases = filterVisibleDatabases(search, groupId, null, branchId, positionLevel, industry, city, tab, destination);
-        List<Database> branchScopedDatabases = filterVisibleDatabases(search, groupId, companyId, null, positionLevel, industry, city, tab, destination);
-        List<Database> cityScopedDatabases = filterVisibleDatabases(search, groupId, companyId, branchId, positionLevel, industry, null, tab, destination);
-        List<Database> industryScopedDatabases = filterVisibleDatabases(search, groupId, companyId, branchId, positionLevel, null, city, tab, destination);
-        List<Database> positionScopedDatabases = filterVisibleDatabases(search, groupId, companyId, branchId, null, industry, city, tab, destination);
+        List<Database> matches = searchVisibleDatabases(search, tab, destination).toList();
+        var groupScopedDatabases = filterDatabases(matches.stream(), null, companyId, branchId, positionLevel, industry, city);
+        var companyScopedDatabases = filterDatabases(matches.stream(), groupId, null, branchId, positionLevel, industry, city);
+        var branchScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, null, positionLevel, industry, city);
+        var cityScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, positionLevel, industry, null);
+        var industryScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, positionLevel, null, city);
+        var positionScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, null, industry, city);
 
-        List<Map<String, Object>> groups = groupScopedDatabases.stream()
+        List<Map<String, Object>> groups = groupScopedDatabases
                 .filter(database -> database.getCompany() != null && database.getCompany().getGroup() != null)
                 .collect(Collectors.toMap(
                         database -> database.getCompany().getGroup().getId(),
@@ -221,7 +208,7 @@ public class DatabaseController {
                 ))
                 .toList();
 
-        List<Map<String, Object>> companies = companyScopedDatabases.stream()
+        List<Map<String, Object>> companies = companyScopedDatabases
                 .filter(database -> database.getCompany() != null)
                 .collect(Collectors.toMap(
                         database -> database.getCompany().getId(),
@@ -237,7 +224,7 @@ public class DatabaseController {
                 ))
                 .toList();
 
-        List<Map<String, Object>> branches = branchScopedDatabases.stream()
+        List<Map<String, Object>> branches = branchScopedDatabases
                 .map(Database::getBranch)
                 .filter(java.util.Objects::nonNull)
                 .collect(Collectors.toMap(CompanyBranch::getId, branch -> branch,
@@ -247,7 +234,7 @@ public class DatabaseController {
                 .map(branch -> Map.<String, Object>of("id", branch.getId(), "companyId", branch.getCompanyId(), "name", safe(branch.getName())))
                 .toList();
 
-        List<Map<String, String>> cities = cityScopedDatabases.stream()
+        List<Map<String, String>> cities = cityScopedDatabases
                 .map(this::contactCity)
                 .filter(value -> !isBlank(value))
                 .collect(Collectors.toMap(
@@ -264,7 +251,7 @@ public class DatabaseController {
                 ))
                 .toList();
 
-        List<String> industries = industryScopedDatabases.stream()
+        List<String> industries = industryScopedDatabases
                 .map(database -> industryFilterLabel(database.getCompany() != null ? database.getCompany().getIndustry() : null))
                 .filter(value -> !value.isBlank())
                 .collect(Collectors.toMap(this::normalizeIndustry, value -> value,
@@ -273,7 +260,7 @@ public class DatabaseController {
                 .sorted(String::compareToIgnoreCase)
                 .toList();
 
-        List<String> positionLevels = positionScopedDatabases.stream()
+        List<String> positionLevels = positionScopedDatabases
                 .map(database -> database.getPositionLevel() != null ? safe(database.getPositionLevel().getValue()).trim() : "")
                 .filter(value -> !value.isBlank())
                 .distinct()
@@ -290,27 +277,31 @@ public class DatabaseController {
         ));
     }
 
-    private List<Database> filterVisibleDatabases(
-            String search,
+    private Stream<Database> searchVisibleDatabases(String search, String tab, String destination) {
+        return searchDatabases(getVisibleDatabases().stream().filter(database -> matchesDestination(database, destination)),
+                search, tab, destination);
+    }
+
+    private Stream<Database> searchDatabases(Stream<Database> databases, String search, String tab, String destination) {
+        String[] terms = search == null || search.isBlank() ? new String[0] : search.trim().toLowerCase(Locale.ROOT).split("\\s+");
+        return databases.filter(database -> matchesTab(database, tab, destination))
+                .filter(database -> matchesSearch(database, terms));
+    }
+
+    private Stream<Database> filterDatabases(
+            Stream<Database> databases,
             Long groupId,
             Long companyId,
             Long branchId,
             String positionLevel,
             String industry,
-            String city,
-            String tab,
-            String destination) {
-        return getVisibleDatabases().stream()
-                .filter(database -> matchesDestination(database, destination))
-                .filter(database -> matchesTab(database, tab, destination))
-                .filter(database -> matchesSearch(database, search))
-                .filter(database -> matchesGroup(database, groupId))
+            String city) {
+        return databases.filter(database -> matchesGroup(database, groupId))
                 .filter(database -> matchesCompany(database, companyId))
                 .filter(database -> matchesBranch(database, branchId))
                 .filter(database -> matchesPositionLevel(database, positionLevel))
                 .filter(database -> matchesIndustry(database, industry))
-                .filter(database -> matchesCity(database, city))
-                .collect(Collectors.toList());
+                .filter(database -> matchesCity(database, city));
     }
 
     @PostMapping
@@ -1029,10 +1020,9 @@ public class DatabaseController {
 
     private boolean matchesTab(Database database, String tab, String destination) {
         String normalizedTab = tab == null ? "all" : tab.trim().toLowerCase(Locale.ROOT);
-        boolean incomplete = isIncompleteForDestination(database, destination);
         return switch (normalizedTab) {
-            case "clean" -> !incomplete;
-            case "dirty" -> incomplete;
+            case "clean" -> !isIncompleteForDestination(database, destination);
+            case "dirty" -> isIncompleteForDestination(database, destination);
             default -> true;
         };
     }
@@ -1044,14 +1034,14 @@ public class DatabaseController {
                 .filter(id -> id != null)
                 .collect(Collectors.toSet());
 
-        return databaseRepository.findAll().stream()
+        return databaseRepository.findAllWithSearchDetails().stream()
                 .filter(database -> database.getIsActive() == null || database.getIsActive())
                 .filter(database -> !confirmedFlaggedDatabaseIds.contains(database.getId()))
                 .collect(Collectors.toList());
     }
 
-    private boolean matchesSearch(Database database, String search) {
-        if (search == null || search.isBlank()) return true;
+    private boolean matchesSearch(Database database, String[] terms) {
+        if (terms.length == 0) return true;
         Company company = database.getCompany();
         String searchable = String.join(" ", safe(database.getFirstName()), safe(database.getLastName()),
                 safe(database.getJobTitle()), safe(database.getPositionLevel() != null ? database.getPositionLevel().getValue() : null),
@@ -1075,8 +1065,7 @@ public class DatabaseController {
                 safe(database.getBranch() != null ? database.getBranch().getName() : null),
                 safe(contactCity(database)), safe(contactAddress(database)), safe(contactOfficePhone(database)))
                 .toLowerCase(Locale.ROOT);
-        return java.util.Arrays.stream(search.trim().toLowerCase(Locale.ROOT).split("\\s+"))
-                .allMatch(searchable::contains);
+        return Arrays.stream(terms).allMatch(searchable::contains);
     }
 
     private boolean matchesGroup(Database database, Long groupId) {

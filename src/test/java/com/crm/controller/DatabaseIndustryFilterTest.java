@@ -53,7 +53,7 @@ class DatabaseIndustryFilterTest {
     @Test void distinctCategoriesNeverMatchBySubstring() {
         Database school = contact(1, "Education"), college = contact(2, "Education - Higher");
         Database tech = contact(3, "Technology"), hybrid = contact(4, "E-Commerce & Technology");
-        when(databases.findAll()).thenReturn(List.of(school, college, tech, hybrid));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(school, college, tech, hybrid));
         assertEquals(List.of(school), exported("Education"));
         assertEquals(List.of(college), exported("Education - Higher"));
         assertEquals(List.of(tech), exported("Technology"));
@@ -69,7 +69,7 @@ class DatabaseIndustryFilterTest {
                 new String[]{"Manufacturing", "Manufaktur"})) {
             List<Database> records = java.util.stream.IntStream.range(0, aliases.length)
                     .mapToObj(i -> contact(i + 1, aliases[i])).toList();
-            when(databases.findAll()).thenReturn(records);
+            when(databases.findAllWithSearchDetails()).thenReturn(records);
             assertEquals(List.of(aliases[0]), options(null, null, "all").get("industries"));
             for (String alias : aliases) assertEquals(records, exported(alias));
             for (int i = 0; i < aliases.length; i++) assertEquals(aliases[i], records.get(i).getCompany().getIndustry());
@@ -80,7 +80,7 @@ class DatabaseIndustryFilterTest {
     @Test void unknownLabelsArePreservedAndCaseWhitespaceDuplicatesCollapse() {
         Database first = contact(1, "Government / Public Institution");
         Database second = contact(2, " government/ public   institution ");
-        when(databases.findAll()).thenReturn(List.of(first, second, contact(3, "Education - Etc.")));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(first, second, contact(3, "Education - Etc.")));
         assertEquals(List.of("Education - Etc.", "Government/Public Institution"), options(null, null, "all").get("industries"));
         assertEquals(List.of(first, second), exported("GOVERNMENT / PUBLIC INSTITUTION"));
         assertTrue(exported("Government - Federal/National").isEmpty());
@@ -88,15 +88,20 @@ class DatabaseIndustryFilterTest {
 
     @Test void listExportAndFacetsAgreeAndStillRespectCompanyAndTabFilters() {
         Database first = contact(1, "Mining / Oil / Gas"), second = contact(2, "Mining/Oil/Gas");
-        when(databases.findAll()).thenReturn(List.of(first, second, contact(3, "Education")));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(first, second, contact(3, "Education")));
         Map<?, ?> page = (Map<?, ?>) controller.getDatabasesList(null, null, null, null, null,
                 "Mining/Oil/Gas", null, "all", "id", "asc", 2, 1, "all", "test").getBody();
         assertEquals(2, page.get("total"));
         assertEquals(2, page.get("totalPages"));
         assertEquals(List.of(second), page.get("items"));
         assertEquals(List.of(first, second), exported("Mining/Oil/Gas"));
-        assertEquals(2, ((List<?>) options("Mining/Oil/Gas", null, "all").get("companies")).size());
-        assertEquals(List.of("Education", "Mining/Oil/Gas"), options("Mining/Oil/Gas", null, "all").get("industries"));
+        clearInvocations(databases, flags);
+        Map<String, Object> industryOptions = options("Mining/Oil/Gas", null, "all");
+        assertEquals(2, ((List<?>) industryOptions.get("companies")).size());
+        assertEquals(List.of("Education", "Mining/Oil/Gas"), industryOptions.get("industries"));
+        verify(databases).findAllWithSearchDetails();
+        verify(databases, never()).findAll();
+        verify(flags).findAll();
         assertEquals(List.of("Mining/Oil/Gas"), options(null, 1L, "all").get("industries"));
         assertEquals(List.of(), options(null, 999L, "all").get("industries"));
         assertEquals(List.of(), options(null, null, "clean").get("industries"));
@@ -106,7 +111,7 @@ class DatabaseIndustryFilterTest {
         Database active = contact(1, "Education"), inactive = contact(2, "Education"), flagged = contact(3, "Education");
         inactive.setIsActive(false);
         Database blank = contact(4, null), noCompany = Database.builder().id(5L).isActive(true).build();
-        when(databases.findAll()).thenReturn(List.of(active, inactive, flagged, blank, noCompany));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(active, inactive, flagged, blank, noCompany));
         when(flags.findAll()).thenReturn(List.of(FlaggedIdentity.builder().database(flagged).status(FlagStatus.confirmed).build()));
         assertEquals(List.of(active), exported("Education"));
         assertEquals(List.of(active, blank, noCompany), exported(null));

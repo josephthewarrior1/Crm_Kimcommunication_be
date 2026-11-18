@@ -38,7 +38,7 @@ class DatabasePartialUpdateTest {
         when(security.getAuthenticatedUser("test")).thenReturn(user);
         when(security.hasAnyRole(user, Role.ADMIN, Role.MANAGER)).thenReturn(true);
         when(databases.findById(42L)).thenReturn(Optional.of(contact));
-        when(databases.findAll()).thenReturn(List.of(contact));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(contact));
         when(databases.save(any())).thenAnswer(call -> call.getArgument(0));
         when(companies.findById(1L)).thenReturn(Optional.of(company));
         when(flags.findAll()).thenReturn(List.of());

@@ -86,8 +86,8 @@ class DatabaseBranchTest {
 
     @Test void searchFacetsExportAndCompletenessUseBranchLocationWithoutCompanyFallback() {
         Database assigned = contact(1L, branch), headquarters = contact(2L, null);
-        when(databases.findAll()).thenReturn(List.of(assigned, headquarters));
-        Map<?, ?> page = (Map<?, ?>) controller.getDatabasesList("BCA Pademangan", null, null, null, null, null,
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(assigned, headquarters));
+        Map<?, ?> page = (Map<?, ?>) controller.getDatabasesList("  pAdEmAnG\tBCA  ", null, null, null, null, null,
                 null, "all", "id", "asc", 1, 10, "all", "test").getBody();
         assertEquals(List.of(assigned), page.get("items"));
         Map<?, ?> exported = (Map<?, ?>) controller.exportDatabases("BCA 022200 Cabang", null, null, 10L,
@@ -101,7 +101,9 @@ class DatabaseBranchTest {
         branch.setCity(null);
         assertEquals(true, ReflectionTestUtils.invokeMethod(controller, "isIncomplete", assigned));
         assertEquals(false, ReflectionTestUtils.invokeMethod(controller, "matchesCity", assigned, "Jakarta"));
-        assertEquals(false, ReflectionTestUtils.invokeMethod(controller, "matchesSearch", assigned, "Head office"));
+        Map<?, ?> headquartersOnly = (Map<?, ?>) controller.exportDatabases("Head office", null, null, null,
+                null, null, null, "all", "id", "asc", "all", "test").getBody();
+        assertEquals(List.of(headquarters), headquartersOnly.get("items"));
         branch.setCity("Bandung"); branch.setAddress("");
         assertEquals(true, ReflectionTestUtils.invokeMethod(controller, "isIncomplete", assigned));
         branch.setAddress("Jl. Cabang"); branch.setOfficePhone(null);

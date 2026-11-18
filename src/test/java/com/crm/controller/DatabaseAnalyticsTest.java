@@ -53,7 +53,7 @@ class DatabaseAnalyticsTest {
         records.get(1).setJobTitle(null);
         records.get(4).setIsActive(false);
         records.get(7).setIsActive(null);
-        when(databases.findAll()).thenReturn(records);
+        when(databases.findAllWithSearchDetails()).thenReturn(records);
         when(flags.findAll()).thenReturn(List.of(
                 FlaggedIdentity.builder().database(records.get(5)).status(FlagStatus.confirmed).build(),
                 FlaggedIdentity.builder().database(records.get(6)).status(FlagStatus.suspected).build(),
@@ -99,7 +99,7 @@ class DatabaseAnalyticsTest {
         var records = new ArrayList<Database>();
         for (int i = 0; i < industries.length; i++) records.add(contact(i + 1, industries[i]));
         records.get(8).setCompany(null);
-        when(databases.findAll()).thenReturn(records);
+        when(databases.findAllWithSearchDetails()).thenReturn(records);
 
         Map<?, ?> result = list(null, null, null, null, null, null, null, "all", 1, 2);
         assertCounts(result, 18, 15, 3);
@@ -134,14 +134,14 @@ class DatabaseAnalyticsTest {
     }
 
     @Test void noMatchesAndEmptyDatasetReturnZeroAnalyticsWithoutInventingAnIndustryBucket() {
-        when(databases.findAll()).thenReturn(List.of(contact(1, "Technology")));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(contact(1, "Technology")));
         Map<?, ?> noMatch = list("no-such-contact", null, null, null, null, null, null, "all", 1, 10);
         assertCounts(noMatch, 0, 0, 0);
         assertEquals(List.of(), noMatch.get("items"));
         assertEquals(List.of(), industries(noMatch));
         assertEquals(List.of(), otherIndustries(noMatch));
         assertEquals(1L, number((Map<?, ?>) noMatch.get("summary"), "all"));
-        when(databases.findAll()).thenReturn(List.of());
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of());
         Map<?, ?> empty = list(null, null, null, null, null, null, null, "all", 1, 10);
         assertCounts(empty, 0, 0, 0);
         assertEquals(List.of(), industries(empty));

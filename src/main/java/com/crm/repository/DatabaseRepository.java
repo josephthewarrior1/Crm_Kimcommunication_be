@@ -2,6 +2,7 @@ package com.crm.repository;
 
 import com.crm.domain.Database;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
 import org.springframework.stereotype.Repository;
 import java.util.List;
 
@@ -34,4 +35,14 @@ public interface DatabaseRepository extends JpaRepository<Database, Long> {
     List<Database> findByFirstNameIgnoreCase(String firstName);
     List<Database> findByMobilePhone(String mobilePhone);
     List<Database> findByNormalizedPhone(String normalizedPhone);
+
+    @Query("""
+            select d from Database d
+            left join fetch d.emails
+            left join fetch d.company company
+            left join fetch company.group
+            left join fetch d.branch
+            where d.isActive is null or d.isActive = true
+            """)
+    List<Database> findAllWithSearchDetails();
 }

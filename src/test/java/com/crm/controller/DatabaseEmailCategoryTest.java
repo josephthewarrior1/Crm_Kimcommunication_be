@@ -101,7 +101,7 @@ class DatabaseEmailCategoryTest {
         inactive.setIsActive(false);
         Database flagged = participant(9, "Flagged", "flagged@gmail.com");
         Database noEmail = Database.builder().id(10L).firstName("Draft").isActive(true).build();
-        when(databases.findAll()).thenReturn(List.of(corporate, student, campus, employee, unnamed,
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(corporate, student, campus, employee, unnamed,
                 legacyGmail, both, inactive, flagged, noEmail));
         when(flags.findAll()).thenReturn(List.of(FlaggedIdentity.builder().database(flagged).status(FlagStatus.confirmed).build()));
 
@@ -214,7 +214,8 @@ class DatabaseEmailCategoryTest {
         assertFalse((Boolean) ReflectionTestUtils.invokeMethod(controller, "participantIncomplete", phoneOnly));
         Database unnamed = participant(42, "", "unnamed@campus.ac.id");
         assertTrue((Boolean) ReflectionTestUtils.invokeMethod(controller, "participantIncomplete", unnamed));
-        assertTrue((Boolean) ReflectionTestUtils.invokeMethod(controller, "matchesSearch", unnamed, "unnamed@campus.ac.id"));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(phoneOnly, unnamed));
+        assertEquals(List.of(unnamed), list("participant", "dirty", 1, 10, "unnamed@campus.ac.id").get("items"));
         assertEquals(DatabaseDestination.PARTICIPANT, unnamed.getDatabaseDestination());
     }
 

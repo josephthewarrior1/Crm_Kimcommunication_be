@@ -79,13 +79,16 @@ class EmsServiceRoutingTest {
         verifyNoInteractions(v2, participants, databases, emails, companies, activities);
     }
 
-    @Test void isolatedIamChangelogIncludesCurrentEmsSourceWithoutAdminSeed() throws Exception {
-        String path = "db/changelog/db.changelog-tagtog-local.yaml";
+    @Test void releaseChangelogIncludesCurrentEmsSourceAndTagtogConnector() throws Exception {
+        String path = "db/changelog/db.changelog-master.yaml";
         try (var resources = new ClassLoaderResourceAccessor()) {
             var log = ChangeLogParserFactory.getInstance().getParser(path, resources)
                     .parse(path, new ChangeLogParameters(), resources);
             assertEquals(1, log.getChangeSets().stream().filter(change -> change.getId().equals("add-ems-source-to-events")).count());
-            assertFalse(log.getChangeSets().stream().anyMatch(change -> change.getFilePath().contains("seed-admin")));
+            for (String migration : List.of("changelog-crm-tagtog-sso.yml", "changelog-crm-project-connector.yml",
+                    "changelog-crm-source-registration-time.yml")) {
+                assertTrue(log.getChangeSets().stream().anyMatch(change -> change.getFilePath().endsWith(migration)), migration);
+            }
         }
     }
 

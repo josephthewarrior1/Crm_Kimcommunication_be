@@ -1,0 +1,11 @@
+databaseChangeLog:
+  - changeSet:
+      id: crm-tagtog-company-session-20261104
+      author: tagtog
+      changes:
+        - addColumn:
+            tableName: session_tokens
+            columns:
+              - column:
+                  name: tagtog_company_id
+                  type: BIGINT

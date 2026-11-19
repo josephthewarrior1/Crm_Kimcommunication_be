@@ -1,0 +1,14 @@
+package com.crm.tagtog;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import java.util.List;
+import static org.junit.jupiter.api.Assertions.*;
+class TagtogServiceScopeTest {
+ static final ObjectMapper JSON=new ObjectMapper();
+ static ObjectNode machine(String mode,long company){var a=JSON.createObjectNode();a.put("actorType","SERVICE");var s=a.putObject("serviceScope");s.put("serviceAccountId","10000000-0000-0000-0000-000000000001");s.put("serviceVersion",1);s.put("workflowId","10000000-0000-0000-0000-000000000002");s.put("workflowVersion",1);s.put("mode",mode);s.put("companyId",company);s.put("sourceProjectId",10);s.put("pmsDatasetId","20000000-0000-0000-0000-000000000001");s.put("emsDatasetId","20000000-0000-0000-0000-000000000002");s.put("crmDatasetId","20000000-0000-0000-0000-000000000003");s.put("emsEventId",100);s.put("crmEventId",200);s.put("emsAccountId",50);return a;}
+ @Test void humansKeepExistingBehaviorAndMalformedServiceScopeFailsClosed(){assertNull(TagtogServiceScope.parse(JSON.createObjectNode(),3));var valid=machine("SYNC",3);assertEquals(10,TagtogServiceScope.parse(valid,3).sourceProjectId());for(String key:List.of("serviceAccountId","serviceVersion","workflowId","workflowVersion","companyId","sourceProjectId","pmsDatasetId","emsDatasetId","crmDatasetId","emsEventId","crmEventId","emsAccountId")){var bad=valid.deepCopy();((ObjectNode)bad.path("serviceScope")).remove(key);assertEquals(403,assertThrows(TagtogException.class,()->TagtogServiceScope.parse(bad,3)).status);}var duplicate=valid.deepCopy();((ObjectNode)duplicate.path("serviceScope")).put("emsDatasetId",duplicate.path("serviceScope").path("pmsDatasetId").asText());assertEquals(403,assertThrows(TagtogException.class,()->TagtogServiceScope.parse(duplicate,3)).status);assertThrows(TagtogException.class,()->TagtogServiceScope.parse(valid,4));assertThrows(TagtogException.class,()->TagtogServiceScope.parse(machine("UNKNOWN",3),3));}
+ @Test void setupCannotReadOrWriteAndSyncAllowsOnlyThisProjectsConnector(){var setup=TagtogServiceScope.parse(machine("SETUP",3),3);var sync=TagtogServiceScope.parse(machine("SYNC",3),3);for(String method:List.of("GET","POST","PUT","DELETE"))for(String route:List.of("/api/auth/me","/api/events","/api/projects/10","/files/private","/api/integrations/tagtog/projects","/api/integrations/tagtog/projects/11/link","/api/integrations/tagtog/projects/10/background-access")){assertThrows(TagtogException.class,()->setup.requireCrmRoute(method,route));assertThrows(TagtogException.class,()->sync.requireCrmRoute(method,route));}
+ sync.requireCrmRoute("GET","/api/integrations/tagtog/projects/10/link");sync.requireCrmRoute("POST","/api/integrations/tagtog/projects/apply");assertThrows(TagtogException.class,()->setup.requireCrmRoute("POST","/api/integrations/tagtog/projects/apply"));
+ }
+}

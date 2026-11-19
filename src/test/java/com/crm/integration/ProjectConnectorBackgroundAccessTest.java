@@ -1,0 +1,26 @@
+package com.crm.integration;
+import com.crm.domain.*;
+import com.crm.tagtog.*;
+import org.junit.jupiter.api.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import java.util.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class ProjectConnectorBackgroundAccessTest {
+ static final UUID PMS=UUID.fromString("20000000-0000-0000-0000-000000000001"),EMS=UUID.fromString("20000000-0000-0000-0000-000000000002"),CRM=UUID.fromString("20000000-0000-0000-0000-000000000003");
+ final TagtogService login=mock(TagtogService.class);final ProjectConnectorConfig config=mock(ProjectConnectorConfig.class);
+ final AppUser human=AppUser.builder().id(1L).roles(Set.of(Role.ADMIN)).allowedEventIds(Set.of()).build(),worker=AppUser.builder().id(2L).roles(Set.of(Role.MANAGER)).allowedEventIds(Set.of(200L)).build();
+ final List<String> calls=new ArrayList<>();boolean mapped=true,granted=false;String destination="PARTICIPANT",eventDestination="PARTICIPANT";int inserts=0;
+ final JdbcTemplate db=mock(JdbcTemplate.class,invocation->{Object[] a=invocation.getRawArguments();if(a.length==0||!(a[0] instanceof String sql))return org.mockito.Answers.RETURNS_DEFAULTS.answer(invocation);calls.add(sql);if(invocation.getMethod().getName().equals("queryForList")){if(sql.contains("tagtog_crm_project_links"))return mapped?List.of(new java.util.LinkedHashMap<String,Object>(){{put("crm_dataset_id",CRM);put("ems_dataset_id",EMS);put("ems_event_id",100L);put("event_id",200L);put("destination",destination);put("event_destination",eventDestination);}}):List.of();if(sql.contains("public.events")||sql.contains("public.app_users"))return List.of(Map.of("id",1L));if(sql.contains("user_allowed_events"))return granted?List.of(Map.of("event_id",200L)):List.of();throw new AssertionError(sql);}if(invocation.getMethod().getName().equals("update")){assertTrue(sql.startsWith("INSERT INTO public.user_allowed_events"));assertFalse(granted);granted=true;inserts++;return 1;}return org.mockito.Answers.RETURNS_DEFAULTS.answer(invocation);});
+ final ProjectConnectorBackgroundAccess access=new ProjectConnectorBackgroundAccess(login,config,db);
+ TagtogServiceScope scope(String mode){return new TagtogServiceScope(UUID.randomUUID(),1,UUID.randomUUID(),1,mode,3,10,PMS,EMS,CRM,100,200,50);}
+ @BeforeEach void setup(){when(config.scope()).thenReturn(new ProjectConnectorConfig.Scope(3,CRM,PMS,EMS));when(login.identity("human")).thenReturn(new TagtogService.NativeIdentity(human,null,null,"5"));machine("SYNC");}
+ void machine(String mode){when(login.identity("machine")).thenReturn(new TagtogService.NativeIdentity(worker,scope(mode),null,"9"));}
+ ProjectConnectorRequest request(long project,Long event,Long ems){return new ProjectConnectorRequest(project,"a".repeat(64),1L,ems,event,null,new ProjectConnectorRequest.Project("Example","2026-11-04","2026-11-05"),List.of(),List.of());}
+ @Test void syncRequiresExactTargetsNativeAssignmentAndExistingMappingBeforeAnyWrite(){access.check("machine",request(10,200L,100L),true);assertEquals(0,inserts);assertTrue(calls.get(0).contains("pg_advisory_xact_lock"));assertTrue(calls.get(1).endsWith("FOR UPDATE OF l"));for(var bad:List.of(request(11,200L,100L),request(10,null,100L),request(10,200L,101L),request(10,201L,100L)))assertEquals(403,assertThrows(TagtogException.class,()->access.check("machine",bad,true)).status);mapped=false;assertEquals(409,assertThrows(TagtogException.class,()->access.check("machine",request(10,200L,100L),true)).status);assertEquals(0,inserts);}
+ @Test void unclassifiedOrChangedNativeEventStopsBackgroundBeforeWrites(){destination=null;assertEquals(409,assertThrows(TagtogException.class,()->access.check("machine",request(10,200L,100L),true)).status);destination="PARTICIPANT";eventDestination="COMPANY";assertEquals(409,assertThrows(TagtogException.class,()->access.check("machine",request(10,200L,100L),true)).status);assertEquals(0,inserts);}
+ @Test void setupCannotReadSyncAndWrongNamespaceDoesNotReachMetadata(){machine("SETUP");assertEquals(403,assertThrows(TagtogException.class,()->access.link("machine",10)).status);assertTrue(calls.isEmpty());machine("SYNC");when(config.scope()).thenReturn(new ProjectConnectorConfig.Scope(4,CRM,PMS,EMS));assertEquals(403,assertThrows(TagtogException.class,()->access.check("machine",request(10,200L,100L),true)).status);assertTrue(calls.isEmpty());}
+ @Test void dualHumanEnrollmentAddsOneGrantAndRetryNeverUpdatesOldRows(){machine("SETUP");worker.setAllowedEventIds(Set.of());var result=access.enroll(10,"human","machine");assertEquals(true,result.get("granted"));assertEquals(2L,result.get("serviceUserId"));access.enroll(10,"human","machine");assertEquals(1,inserts);assertTrue(calls.stream().noneMatch(s->s.startsWith("UPDATE")||s.startsWith("DELETE")||s.contains("instance_owner")&&s.contains("FOR UPDATE")));}
+ @Test void serviceCannotEnrollItselfAndHumanMustHaveNativeEditVisibility(){machine("SETUP");assertEquals(403,assertThrows(TagtogException.class,()->access.enroll(10,"machine","machine")).status);assertEquals(0,inserts);human.setRoles(Set.of(Role.MANAGER));assertEquals(403,assertThrows(TagtogException.class,()->access.enroll(10,"human","machine")).status);assertEquals(0,inserts);human.setAllowedEventIds(Set.of(200L));access.enroll(10,"human","machine");assertEquals(1,inserts);}
+}

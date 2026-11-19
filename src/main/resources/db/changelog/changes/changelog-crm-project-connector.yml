@@ -1,0 +1,55 @@
+databaseChangeLog:
+  - changeSet:
+      id: tagtog-crm-project-connector-v1
+      author: codex
+      changes:
+        - sql:
+            dbms: postgresql
+            splitStatements: false
+            sql: |
+              CREATE TABLE public.tagtog_crm_project_links (
+                company_id bigint NOT NULL CHECK(company_id>0),
+                pms_dataset_id uuid NOT NULL,
+                pms_project_id bigint NOT NULL CHECK(pms_project_id>0),
+                crm_dataset_id uuid NOT NULL,
+                ems_dataset_id uuid NOT NULL,
+                ems_event_id bigint NOT NULL CHECK(ems_event_id>0),
+                event_id bigint NOT NULL REFERENCES public.events(id),
+                client_company_id bigint REFERENCES public.companies(id),
+                managed boolean NOT NULL,
+                version bigint NOT NULL CHECK(version>0),
+                source_hash varchar(64) NOT NULL,
+                payload_hash varchar(64) NOT NULL,
+                event_snapshot jsonb,
+                source_snapshot jsonb NOT NULL,
+                updated_at timestamptz NOT NULL DEFAULT now(),
+                PRIMARY KEY(company_id,pms_dataset_id,pms_project_id),
+                UNIQUE(company_id,event_id),
+                UNIQUE(company_id,ems_dataset_id,ems_event_id)
+              );
+              CREATE TABLE public.tagtog_crm_person_links (
+                company_id bigint NOT NULL,
+                ems_dataset_id uuid NOT NULL,
+                source_person_key varchar(160) NOT NULL,
+                database_id bigint NOT NULL REFERENCES public.databases(id),
+                managed boolean NOT NULL,
+                profile_snapshot jsonb,
+                email_id bigint REFERENCES public.database_emails(id),
+                email_snapshot jsonb,
+                PRIMARY KEY(company_id,ems_dataset_id,source_person_key)
+              );
+              CREATE TABLE public.tagtog_crm_registration_links (
+                company_id bigint NOT NULL,
+                pms_dataset_id uuid NOT NULL,
+                pms_project_id bigint NOT NULL,
+                registration_id bigint NOT NULL CHECK(registration_id>0),
+                source_person_key varchar(160) NOT NULL,
+                participant_id bigint NOT NULL REFERENCES public.event_participants(id),
+                managed boolean NOT NULL,
+                participant_snapshot jsonb,
+                source_snapshot jsonb NOT NULL,
+                PRIMARY KEY(company_id,pms_dataset_id,pms_project_id,registration_id),
+                UNIQUE(company_id,pms_dataset_id,pms_project_id,participant_id),
+                FOREIGN KEY(company_id,pms_dataset_id,pms_project_id)
+                  REFERENCES public.tagtog_crm_project_links(company_id,pms_dataset_id,pms_project_id)
+              );

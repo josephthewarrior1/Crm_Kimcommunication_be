@@ -52,3 +52,15 @@ databaseChangeLog:
       file: db/changelog/changes/changelog-crm-ems-company-review.yml
   - include:
       file: db/changelog/changes/changelog-crm-ems-identity-review.yml
+  - include:
+      file: db/changelog/changes/changelog-crm-tagtog-sso.yml
+  - include:
+      file: db/changelog/changes/changelog-crm-tagtog-link-version.yml
+  - include:
+      file: db/changelog/changes/changelog-crm-tagtog-company-session.yml
+  - include:
+      file: db/changelog/changes/changelog-crm-project-connector.yml
+  - include:
+      file: db/changelog/changes/changelog-crm-project-connector-destinations.yml
+  - include:
+      file: db/changelog/changes/changelog-crm-source-registration-time.yml

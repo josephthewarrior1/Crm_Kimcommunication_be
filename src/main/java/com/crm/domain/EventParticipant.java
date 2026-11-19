@@ -36,6 +36,11 @@ public class EventParticipant {
     @Column(name = "requested_at")
     private LocalDateTime requestedAt;
 
+    /** Read-only source provenance, enriched after native authorization; never persisted on this entity. */
+    @Transient
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private String sourceRegisteredAt;
+
     @Column(name = "responded_at")
     private LocalDateTime respondedAt;
 

@@ -65,6 +65,93 @@ class EmsServiceRoutingTest {
         ReflectionTestUtils.setField(service, "eventParticipantActivityRepository", activities);
     }
 
+    @Test void disabledIntegrationStopsBothEmsSourcesBeforeNetworkOrCrmAccess() {
+        ReflectionTestUtils.setField(service, "emsIntegrationEnabled", false);
+        for (EmsSource source : EmsSource.values()) {
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.getUpcomingEvents(source)).getStatusCode());
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.getEventParticipants(42L, source)).getStatusCode());
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.syncParticipantsForEvent(Event.builder().id(1L).emsEventId(42L).emsSource(source).build(), "fixture")).getStatusCode());
+        }
+        legacy.verify();
+        verifyNoInteractions(v2, participants, databases, emails, companies, activities);
+    }
+
+    @Test void isolatedIamChangelogIncludesCurrentEmsSourceWithoutAdminSeed() throws Exception {
+        String path = "db/changelog/db.changelog-tagtog-local.yaml";
+        try (var resources = new ClassLoaderResourceAccessor()) {
+            var log = ChangeLogParserFactory.getInstance().getParser(path, resources)
+                    .parse(path, new ChangeLogParameters(), resources);
+            assertEquals(1, log.getChangeSets().stream().filter(change -> change.getId().equals("add-ems-source-to-events")).count());
+            assertFalse(log.getChangeSets().stream().anyMatch(change -> change.getFilePath().contains("seed-admin")));
+        }
+    }
+
+    @Test void tagtogModeStopsEveryLegacyListPreviewAndSyncEvenIfStandaloneFlagWasEnabled() {
+        var central = new com.crm.tagtog.TagtogProperties();
+        central.enabled = true;
+        ReflectionTestUtils.setField(service, "tagtogConfig", central);
+        ReflectionTestUtils.setField(service, "emsIntegrationEnabled", true);
+        for (EmsSource source : EmsSource.values()) {
+            var event = Event.builder().id(1L).emsEventId(42L).emsSource(source)
+                    .syncDestination(DatabaseDestination.PARTICIPANT).build();
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.getUpcomingEvents(source)).getStatusCode());
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.getEventParticipants(42L, source)).getStatusCode());
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.previewParticipantsForEvent(event)).getStatusCode());
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.syncParticipantsForEvent(event, "unused-preview")).getStatusCode());
+        }
+        legacy.verify();
+        verifyNoInteractions(v2, participants, databases, emails, companies, activities);
+    }
+
+    @Test void missingStandaloneLegacySettingsRejectBeforeNetworkOrCrmAccess() {
+        for (String field : List.of("emsApiUrl", "emsAdminEmail", "emsAdminPassword")) {
+            Object previous = ReflectionTestUtils.getField(service, field);
+            for (String missing : new String[]{null, "", "   "}) {
+                ReflectionTestUtils.setField(service, field, missing);
+                assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                        () -> service.getUpcomingEvents(EmsSource.LEGACY)).getStatusCode());
+                assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                        () -> service.getEventParticipants(42L, EmsSource.LEGACY)).getStatusCode());
+            }
+            ReflectionTestUtils.setField(service, field, previous);
+        }
+        legacy.verify();
+        verifyNoInteractions(v2, participants, databases, emails, companies, activities);
+    }
+
+    @Test void invalidStandaloneLegacyUrlCannotSendCredentialsOrRequests() {
+        for (String url : List.of("not-a-url", "ftp://legacy.invalid", "https://user:fixture@legacy.invalid",
+                "https://legacy.invalid?fixture=value", "https://legacy.invalid#fragment")) {
+            ReflectionTestUtils.setField(service, "emsApiUrl", url);
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.getUpcomingEvents(EmsSource.LEGACY)).getStatusCode());
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                    () -> service.getEventParticipants(42L, EmsSource.LEGACY)).getStatusCode());
+        }
+        legacy.verify();
+        verifyNoInteractions(v2, participants, databases, emails, companies, activities);
+    }
+
+    @Test void standaloneV2DoesNotRequireLegacyCredentials() {
+        ReflectionTestUtils.setField(service, "emsApiUrl", "");
+        ReflectionTestUtils.setField(service, "emsAdminEmail", "");
+        ReflectionTestUtils.setField(service, "emsAdminPassword", "");
+        List<Map<String, Object>> events = List.of(Map.of("id", 42L));
+        when(v2.getEvents()).thenReturn(events);
+        when(v2.getEventParticipants(42L)).thenReturn(events);
+        assertSame(events, service.getUpcomingEvents(EmsSource.V2));
+        assertSame(events, service.getEventParticipants(42L, EmsSource.V2));
+        legacy.verify();
+        verifyNoInteractions(participants, databases, emails, companies, activities);
+    }
+
     @Test void originalOverloadsExplicitLegacyAndNullSourceUseOnlyTheLegacyTransport() {
         expectLegacyLogin(6);
         expectLegacyGet("/api/admin/v1/events_upcoming", 3, "[{\"id\":42}]");

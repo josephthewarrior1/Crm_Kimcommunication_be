@@ -87,6 +87,9 @@ public class EventController {
     private EventParticipantRepository eventParticipantRepository;
 
     @Autowired
+    private com.crm.integration.SourceRegistrationTimeReader sourceRegistrationTimes;
+
+    @Autowired
     private FlaggedIdentityRepository flaggedIdentityRepository;
 
     @Autowired
@@ -103,6 +106,9 @@ public class EventController {
 
     @Autowired
     private com.crm.service.EmsService emsService;
+
+    @Autowired
+    private com.crm.integration.ProjectConnectorClassificationService connectorClassification;
 
     @GetMapping("/ems-upcoming")
     public ResponseEntity<?> getEmsUpcomingEvents(
@@ -336,6 +342,7 @@ public class EventController {
         int fromIndex = Math.min((safePage - 1) * safeSize, total);
         int toIndex = Math.min(fromIndex + safeSize, total);
         List<EventParticipant> items = filtered.subList(fromIndex, toIndex);
+        if(sourceRegistrationTimes!=null)sourceRegistrationTimes.enrich(items);
 
         return ResponseEntity.ok(Map.of(
                 "eventId", id,
@@ -1294,6 +1301,9 @@ public class EventController {
         }
         if (!securityHelper.hasAnyRole(currentUser, Role.ADMIN, Role.MANAGER)) {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN or MANAGER can create events");
+        }
+        if (event == null || event.getId() != null) {
+            return ResponseEntity.badRequest().body("ID event baru ditentukan oleh server. Gunakan alur edit untuk event yang sudah ada.");
         }
 
         if (event.getName() == null || event.getName().trim().isEmpty()) {
@@ -2548,6 +2558,9 @@ public class EventController {
         if (selected == null) return null; // An omitted edit field preserves an existing or legacy type.
         if (!isEventDestination(selected)) return ResponseEntity.badRequest().body("Pilih tipe event Korporat atau Peserta.");
         if (selected == event.getSyncDestination()) return null;
+        if (connectorClassification != null && connectorClassification.linkedEvent(event.getId())) {
+            return ResponseEntity.status(409).body("Jenis data event yang terhubung TAGTOG harus ditinjau melalui tombol Sync → Data terhubung. Pilih jenis data dan periksa dampaknya di sana agar hubungan peserta tetap utuh.");
+        }
         List<EventParticipant> participants = eventParticipantRepository.findByEventId(event.getId());
         if (participants.isEmpty()) return null;
         if (event.getSyncDestination() != null) {

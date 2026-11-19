@@ -12,13 +12,17 @@ import org.springframework.http.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.*;
 
 @Service
 public class EmsService {
 
-    @Value("${EMS_API_URL:https://api.admin.event.kimcommunication.com}")
+    @Value("${ems.integration.enabled:true}")
+    private boolean emsIntegrationEnabled = true;
+
+    @Value("${EMS_API_URL:}")
     private String emsApiUrl;
 
     @Value("${EMS_ADMIN_EMAIL:}")
@@ -47,13 +51,30 @@ public class EmsService {
 
     private final RestTemplate restTemplate = new RestTemplate();
 
-    private String getEmsAccessToken() {
+    private String legacyBaseUrl() {
         if (isBlank(emsAdminEmail) || isBlank(emsAdminPassword)) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "Konfigurasi login EMS lama belum lengkap. Isi EMS_ADMIN_EMAIL dan EMS_ADMIN_PASSWORD di server.");
         }
+        if (isBlank(emsApiUrl)) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Legacy EMS connection is not configured");
+        }
         try {
-            String loginUrl = emsApiUrl + "/api/admin/v1/login";
+            java.net.URI uri = java.net.URI.create(emsApiUrl.trim());
+            if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme())) || uri.getHost() == null
+                    || uri.getUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+                throw new IllegalArgumentException();
+            }
+            return emsApiUrl.trim().replaceAll("/+$", "");
+        } catch (IllegalArgumentException invalid) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Legacy EMS API URL is invalid");
+        }
+    }
+
+    private String getEmsAccessToken(String baseUrl) {
+        if (!emsIntegrationEnabled) return null;
+        try {
+            String loginUrl = baseUrl + "/api/admin/v1/login";
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
             headers.setAccept(Collections.singletonList(MediaType.APPLICATION_JSON));
@@ -72,7 +93,7 @@ public class EmsService {
                 }
             }
         } catch (Exception e) {
-            System.err.println("EMS login error: " + e.getMessage());
+            System.err.println("EMS login failed.");
         }
         return null;
     }
@@ -82,12 +103,14 @@ public class EmsService {
     }
 
     public Object getUpcomingEvents(EmsSource source) {
+        requireEmsIntegrationEnabled();
         if (source == EmsSource.V2) return emsV2Client.getEvents();
-        String token = getEmsAccessToken();
+        String baseUrl = legacyBaseUrl();
         try {
+            String token = getEmsAccessToken(baseUrl);
             if (token == null) return Collections.emptyList();
 
-            String eventsUrl = emsApiUrl + "/api/admin/v1/events_upcoming";
+            String eventsUrl = baseUrl + "/api/admin/v1/events_upcoming";
             HttpHeaders eventsHeaders = new HttpHeaders();
             eventsHeaders.setBearerAuth(token);
             eventsHeaders.setAccept(Collections.singletonList(MediaType.APPLICATION_JSON));
@@ -101,7 +124,7 @@ public class EmsService {
             }
             return Collections.emptyList();
         } catch (Exception e) {
-            System.err.println("Error fetching EMS events: " + e.getMessage());
+            System.err.println("Fetching EMS events failed.");
             return Collections.emptyList();
         }
     }
@@ -111,12 +134,14 @@ public class EmsService {
     }
 
     public Object getEventParticipants(Long emsEventId, EmsSource source) {
+        requireEmsIntegrationEnabled();
         if (source == EmsSource.V2) return emsV2Client.getEventParticipants(emsEventId);
-        String token = getEmsAccessToken();
+        String baseUrl = legacyBaseUrl();
         try {
+            String token = getEmsAccessToken(baseUrl);
             if (token == null) return Collections.emptyList();
 
-            String url = emsApiUrl + "/api/admin/v1/events/" + emsEventId + "/registers";
+            String url = baseUrl + "/api/admin/v1/events/" + emsEventId + "/registers";
             HttpHeaders headers = new HttpHeaders();
             headers.setBearerAuth(token);
             headers.setAccept(Collections.singletonList(MediaType.APPLICATION_JSON));
@@ -130,9 +155,15 @@ public class EmsService {
             }
             return Collections.emptyList();
         } catch (Exception e) {
-            System.err.println("Error fetching EMS event participants: " + e.getMessage());
+            System.err.println("Fetching EMS event participants failed.");
             return Collections.emptyList();
         }
+    }
+
+    @Autowired private com.crm.tagtog.TagtogProperties tagtogConfig;
+    private void requireEmsIntegrationEnabled() {
+        if ((tagtogConfig != null && tagtogConfig.enabled) || !emsIntegrationEnabled)
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Use the company-scoped TAGTOG connector in this environment");
     }
 
     private record Registration(Map item, Map profile, String email, String salutation, String firstName,
@@ -215,6 +246,7 @@ public class EmsService {
                             Map<String, String> effectiveApprovals, Set<String> sharedEmails, Map<String, Object> preview) {}
 
     public Map<String, Object> previewParticipantsForEvent(Event event) {
+        requireEmsIntegrationEnabled();
         return plan(event).preview();
     }
 
@@ -811,6 +843,7 @@ public class EmsService {
 
     @Transactional
     public Map<String, Object> syncParticipantsForEvent(Event event, String previewToken) {
+        requireEmsIntegrationEnabled();
         SyncPlan current = plan(event);
         if (previewToken == null || !Objects.equals(previewToken, current.preview().get("previewToken"))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Data atau tujuan sync berubah. Preview ulang sebelum melanjutkan.");

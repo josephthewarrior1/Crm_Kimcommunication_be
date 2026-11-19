@@ -1,0 +1,48 @@
+databaseChangeLog:
+  - changeSet:
+      id: tagtog-crm-project-connector-destinations-v1
+      author: codex
+      changes:
+        - sql:
+            dbms: postgresql
+            splitStatements: false
+            sql: |
+              -- Add only connector classification/provenance. Existing native business IDs are never guessed or reassigned.
+              ALTER TABLE public.tagtog_crm_project_links ADD COLUMN destination varchar(16);
+              ALTER TABLE public.tagtog_crm_person_links ADD COLUMN destination varchar(16);
+              ALTER TABLE public.tagtog_crm_registration_links ADD COLUMN destination varchar(16);
+              UPDATE public.tagtog_crm_project_links l SET destination=e.sync_destination
+                FROM public.events e WHERE e.id=l.event_id AND e.sync_destination IN ('COMPANY','PARTICIPANT');
+              UPDATE public.tagtog_crm_person_links l SET destination=d.database_destination
+                FROM public.databases d WHERE d.id=l.database_id AND d.database_destination IN ('COMPANY','PARTICIPANT');
+              UPDATE public.tagtog_crm_registration_links l SET destination=p.destination
+                FROM public.tagtog_crm_project_links p WHERE p.company_id=l.company_id
+                  AND p.pms_dataset_id=l.pms_dataset_id AND p.pms_project_id=l.pms_project_id;
+              ALTER TABLE public.tagtog_crm_person_links ALTER COLUMN destination SET NOT NULL;
+              ALTER TABLE public.tagtog_crm_person_links DROP CONSTRAINT tagtog_crm_person_links_pkey;
+              ALTER TABLE public.tagtog_crm_person_links ADD PRIMARY KEY(company_id,ems_dataset_id,destination,source_person_key);
+              ALTER TABLE public.tagtog_crm_project_links ADD CONSTRAINT chk_tagtog_project_destination CHECK(destination IN ('COMPANY','PARTICIPANT'));
+              ALTER TABLE public.tagtog_crm_person_links ADD CONSTRAINT chk_tagtog_person_destination CHECK(destination IN ('COMPANY','PARTICIPANT'));
+              ALTER TABLE public.tagtog_crm_registration_links ADD CONSTRAINT chk_tagtog_registration_destination CHECK(destination IN ('COMPANY','PARTICIPANT'));
+              -- Extend a managed snapshot only if all its old managed fields still exactly match. An edit remains a conflict.
+              UPDATE public.tagtog_crm_project_links l SET event_snapshot=l.event_snapshot || jsonb_build_object('sync_destination',e.sync_destination)
+                FROM public.events e WHERE e.id=l.event_id AND l.managed=true
+                  AND l.event_snapshot=jsonb_build_object('name',e.name,'date_start',e.date_start,'date_end',e.date_end);
+              UPDATE public.tagtog_crm_person_links l SET profile_snapshot=l.profile_snapshot || jsonb_build_object(
+                  'database_destination',d.database_destination,'branch_id',d.branch_id,
+                  'institution_name',d.institution_name,'participant_category',d.participant_category,
+                  'organization_group_name',d.organization_group_name,'organization_brand_name',d.organization_brand_name,
+                  'organization_address',d.organization_address,'organization_office_phone',d.organization_office_phone,
+                  'organization_industry',d.organization_industry,'organization_size_revenue',d.organization_size_revenue,
+                  'organization_size_employee',d.organization_size_employee,'organization_branch_name',d.organization_branch_name,
+                  'organization_postal_code',d.organization_postal_code,'organization_website',d.organization_website)
+                FROM public.databases d WHERE d.id=l.database_id AND l.managed=true
+                  AND l.profile_snapshot=jsonb_build_object('first_name',d.first_name,'last_name',d.last_name,
+                    'mobile_phone',d.mobile_phone,'job_title',d.job_title,'company_id',d.company_id,
+                    'is_active',d.is_active,'created_by_user_id',d.created_by_user_id,'entry_method',d.entry_method);
+              UPDATE public.tagtog_crm_person_links l SET email_snapshot=l.email_snapshot || jsonb_build_object('database_destination',e.database_destination)
+                FROM public.database_emails e WHERE e.id=l.email_id AND l.managed=true
+                  AND l.email_snapshot=jsonb_build_object('email',e.email,'email_type',e.email_type,'database_id',e.database_id,
+                    'is_primary',e.is_primary,'is_verified',e.is_verified,'is_corporate',e.is_corporate);
+              COMMENT ON COLUMN public.tagtog_crm_project_links.destination IS 'Null legacy events require human classification and a reviewed sync before background access.';
+              COMMENT ON COLUMN public.tagtog_crm_person_links.destination IS 'Separate exact EMS person mappings per CRM profile classification; no inferred cross-profile merge.';

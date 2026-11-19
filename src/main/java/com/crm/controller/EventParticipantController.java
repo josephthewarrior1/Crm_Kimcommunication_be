@@ -30,6 +30,9 @@ public class EventParticipantController {
     private EventParticipantRepository eventParticipantRepository;
 
     @Autowired
+    private com.crm.integration.SourceRegistrationTimeReader sourceRegistrationTimes;
+
+    @Autowired
     private EventRepository eventRepository;
 
     @Autowired
@@ -54,12 +57,16 @@ public class EventParticipantController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
         if (isViewer(currentUser)) {
-            return ResponseEntity.ok(eventParticipantRepository.findAll().stream()
+            var visible=eventParticipantRepository.findAll().stream()
                     .filter(participant -> participant.getEvent() != null
                             && currentUser.getAllowedEventIds().contains(participant.getEvent().getId()))
-                    .toList());
+                    .toList();
+            if(sourceRegistrationTimes!=null)sourceRegistrationTimes.enrich(visible);
+            return ResponseEntity.ok(visible);
         }
-        return ResponseEntity.ok(eventParticipantRepository.findAll());
+        var visible=eventParticipantRepository.findAll();
+        if(sourceRegistrationTimes!=null)sourceRegistrationTimes.enrich(visible);
+        return ResponseEntity.ok(visible);
     }
 
     @PostMapping

@@ -1,0 +1,13 @@
+databaseChangeLog:
+  - changeSet:
+      id: tagtog-crm-source-registration-time-v1
+      author: codex
+      changes:
+        - addColumn:
+            schemaName: public
+            tableName: tagtog_crm_registration_links
+            columns:
+              - column:
+                  name: source_registered_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  remarks: Explicit EMS registration instant; native participant/import dates remain unchanged

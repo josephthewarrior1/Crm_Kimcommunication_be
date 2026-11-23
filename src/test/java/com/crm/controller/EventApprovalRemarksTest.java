@@ -22,6 +22,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -57,6 +58,60 @@ class EventApprovalRemarksTest {
         authenticate(Role.ADMIN, Set.of(1L));
         rows = new ArrayList<>();
         mvc = standaloneSetup(controller).build();
+    }
+
+    @Test void eventListLoadsParticipantsForTheVisiblePageOnly() throws Exception {
+        event.setDateStart(LocalDate.of(2026, 11, 20));
+        event.setTargetParticipants(2);
+        Event newer = Event.builder().id(2L).name("Newer review event").dateStart(LocalDate.of(2026, 11, 21)).build();
+        Event restricted = Event.builder().id(3L).name("Restricted review event").dateStart(LocalDate.of(2026, 11, 22)).build();
+        authenticate(Role.MANAGER, Set.of(1L, 2L));
+        when(events.findAll()).thenReturn(List.of(event, newer, restricted));
+        EventParticipant arrived = participant(1, ParticipantStatus.white);
+        arrived.setAttendanceStatus(AttendanceStatus.attended);
+        arrived.setReminderHariH("on_the_way");
+        EventParticipant reminded = participant(2, ParticipantStatus.green);
+        reminded.setReminderHariH("ON_LOCATION");
+        when(participants.findByEventIdIn(List.of(1L))).thenReturn(List.of(arrived, reminded, participant(3, ParticipantStatus.white)));
+
+        JsonNode page = json.readTree(mvc.perform(get("/api/events/list").param("search", "review")
+                .param("page", "2").param("size", "1").header("Authorization", "Bearer test"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertEquals(2, page.path("total").asInt());
+        assertEquals(List.of(1L), ids(page));
+        assertEquals(2, page.at("/items/0/registeredCount").asInt());
+        assertEquals(2, page.at("/items/0/onLocationCount").asInt());
+        assertTrue(page.at("/items/0/targetAchieved").asBoolean());
+
+        mvc.perform(get("/api/events/list").param("page", "3").param("size", "1").header("Authorization", "Bearer test"))
+                .andExpect(status().isOk());
+        verify(participants).findByEventIdIn(List.of(1L));
+        verifyNoMoreInteractions(participants);
+    }
+
+    @Test void statisticsExposesEventBadgesUsingTheExistingUiPredicates() throws Exception {
+        EventParticipant clientDeclined = participant(1, ParticipantStatus.green);
+        clientDeclined.setConfirmationStatus(" DECLINED ");
+        EventParticipant legacyPreEventDeclined = participant(2, ParticipantStatus.white);
+        legacyPreEventDeclined.setPreEventApprovalStatus(null);
+        legacyPreEventDeclined.setNotes("[PreEventApproval: Declined]");
+        EventParticipant aliasAwaitingReview = participant(3, ParticipantStatus.white);
+        aliasAwaitingReview.setConfirmationStatus("pending");
+        aliasAwaitingReview.setAttendanceStatus(AttendanceStatus.attended);
+        aliasAwaitingReview.setEmsClientDeclineReviewRequired(true);
+        EventParticipant resolvedAlias = participant(4, ParticipantStatus.registered);
+        resolvedAlias.setEmsClientDeclineReviewRequired(true);
+        EventParticipant noShow = participant(5, ParticipantStatus.white);
+        noShow.setAttendanceStatus(AttendanceStatus.no_show);
+        rows.addAll(List.of(clientDeclined, legacyPreEventDeclined, aliasAwaitingReview, resolvedAlias, noShow));
+
+        JsonNode response = response("statistics", "request").path("scopes");
+        for (String scope : List.of("all", "mine")) {
+            assertEquals(5, response.path(scope).path("participantCount").asInt());
+            assertEquals(3, response.path(scope).path("registeredCount").asInt());
+            assertEquals(3, response.path(scope).path("declinedCount").asInt());
+            assertEquals(1, response.path(scope).path("pendingApproval").asInt());
+        }
     }
 
     @Test void clientDeclineRemainsDeclinedForEveryFormerActiveEmsOverride() throws Exception {

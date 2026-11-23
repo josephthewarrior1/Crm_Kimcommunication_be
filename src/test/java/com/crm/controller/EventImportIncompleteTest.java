@@ -63,8 +63,9 @@ class EventImportIncompleteTest {
         assertEquals(2,summary.get("validCount"));assertEquals(0,summary.get("errorCount"));assertEquals(1,summary.get("blankCount"));
         List<?> rows=(List<?>)body.get("rows");
         assertEquals(List.of(),((Map<?,?>)rows.get(0)).get("issues"));
-        assertTrue(((List<?>)((Map<?,?>)rows.get(0)).get("missingFields")).containsAll(List.of("Company Name","Mobile Phone","Last Name")));
-        assertEquals(1,((List<?>)((Map<?,?>)rows.get(0)).get("warnings")).size());
+        assertTrue(((List<?>)((Map<?,?>)rows.get(0)).get("missingFields")).containsAll(List.of("Company Name","Mobile Phone","Last Name","Company Email")));
+        assertTrue(((List<?>)((Map<?,?>)rows.get(0)).get("warnings")).stream()
+                .anyMatch(warning -> warning.toString().contains("Nomor HP/WhatsApp belum diisi")));
         assertEquals(List.of(),((Map<?,?>)rows.get(1)).get("warnings"));
         verify(databases,never()).save(any());verify(participants,never()).save(any());
         assertEquals(200,controller.importEventParticipants(1L,file,"request",null,"test").getStatusCode().value());
@@ -75,7 +76,8 @@ class EventImportIncompleteTest {
             assertTrue((Boolean)ReflectionTestUtils.invokeMethod(new DatabaseController(),"isIncomplete",contact));
             assertEquals(7L,contact.getCreatedByUserId());assertEquals("excel_import",contact.getEntryMethod());
         }
-        assertEquals("alya@gmail.com",addresses.get(0).getEmail()); // Old CRM email policy is preserved.
+        assertEquals("alya@gmail.com",addresses.get(0).getEmail());
+        assertEquals("personal",addresses.get(0).getEmailType());
         for(EventParticipant link:links){assertEquals("[Origin: Request]",link.getNotes());assertEquals("pending",link.getPreEventApprovalStatus());}
         verify(companies,never()).save(any());verify(groups,never()).save(any());
     }

@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.io.ByteArrayOutputStream;
+import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.*;
@@ -143,8 +144,15 @@ class EventImportDestinationTest {
     @Test void companyEventKeepsIncompleteRequestsAndCreatesSeparateCompanyProfile() throws Exception {
         typeEvent(1L, DatabaseDestination.COMPANY);
         var gmail = companyFile("alex@gmail.com");
+        Map<?, ?> preview = previewRow(gmail, "company");
+        assertEquals("valid", preview.get("status"));
+        assertEquals("", preview.get("companyEmail"));
+        assertEquals("alex@gmail.com", preview.get("personalEmail"));
+        assertTrue(preview.get("warnings").toString().contains("penyedia publik"));
         assertEquals(200, controller.importEventParticipants(1L, gmail, "request", "company", "test").getStatusCode().value());
         assertEquals(DatabaseDestination.COMPANY, contacts.get(0).getDatabaseDestination());
+        assertEquals("personal", addresses.get(0).getEmailType());
+        assertFalse(addresses.get(0).getIsCorporate());
         assertTrue((Boolean) ReflectionTestUtils.invokeMethod(new DatabaseController(), "isIncomplete", contacts.get(0)));
         Database old = oldContact("Alex", "Example", "alex@campus.ac.id", DatabaseDestination.PARTICIPANT);
         var campus = simpleFile(new String[]{"Alex", "Example", "alex@campus.ac.id", "", "Example Employer"});
@@ -154,6 +162,102 @@ class EventImportDestinationTest {
         assertEquals(3, contacts.size()); assertEquals(2, attendance.size());
         assertEquals(DatabaseDestination.COMPANY, attendance.get(1).getDatabase().getDatabaseDestination());
         assertNotEquals(old.getId(), attendance.get(1).getDatabase().getId());
+    }
+
+    @Test void explicitOfficeEmailCorrectsSingleLegacyOwnerAlreadyInEventWithoutChangingOtherFlags() throws Exception {
+        typeEvent(1L, DatabaseDestination.COMPANY);
+        Database contact = oldContact("Alex", "Example", "Alex@Employer.Example", DatabaseDestination.COMPANY);
+        DatabaseEmail legacy = contact.getEmails().get(0);
+        long legacyId = legacy.getId();
+        var createdAt = LocalDateTime.of(2026, 6, 30, 9, 0);
+        legacy.setCreatedAt(createdAt);
+        legacy.setIsPrimary(true);
+        legacy.setIsVerified(false);
+        attendance.add(EventParticipant.builder().id(2L).event(eventRecords.get(1L)).database(contact).build());
+        var upload = file(new String[]{"Email Kantor", "Email Pribadi", "First Name", "Last Name"},
+                new String[]{"alex@employer.example; alex@gmail.com", "alex@gmail.com; alex@personal.example; alex@employer.example", "Alex", "Example"});
+
+        Map<?, ?> preview = previewRow(upload, "company");
+        assertEquals("duplicate", preview.get("status"));
+        assertEquals(contact.getId(), preview.get("existingDatabaseId"));
+        assertEquals("alex@employer.example", preview.get("companyEmail"));
+        assertEquals("alex@gmail.com; alex@personal.example; alex@employer.example", preview.get("personalEmail"));
+        assertTrue(preview.get("warnings").toString().contains("tersimpan sebagai Personal"));
+        assertTrue(((List<?>) preview.get("warnings")).contains(
+                "Cek alamat di Email Personal: alex@personal.example. Jika ini email kantor, pindahkan ke kolom Email Kantor."));
+        assertEquals("personal", legacy.getEmailType());
+        verify(emails, never()).save(any());
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertEquals(200, controller.importEventParticipants(1L, upload, "request", "company", "test").getStatusCode().value());
+        }
+        assertEquals(List.of(contact), contacts);
+        assertEquals(1, attendance.size());
+        assertEquals(3, addresses.size());
+        assertEquals(legacyId, legacy.getId());
+        assertEquals("Alex@Employer.Example", legacy.getEmail());
+        assertEquals(createdAt, legacy.getCreatedAt());
+        assertEquals("company", legacy.getEmailType());
+        assertTrue(legacy.getIsCorporate());
+        assertTrue(legacy.getIsPrimary());
+        assertFalse(legacy.getIsVerified());
+        for (DatabaseEmail email : addresses.subList(1, 3)) {
+            assertEquals("personal", email.getEmailType());
+            assertFalse(email.getIsCorporate());
+        }
+        verify(emails, times(1)).save(legacy);
+    }
+
+    @Test void genericAndPersonalColumnsPreserveExistingEmailTypes() throws Exception {
+        typeEvent(1L, DatabaseDestination.COMPANY);
+        Database contact = oldContact("Alex", "Example", "alex@employer.example", DatabaseDestination.COMPANY);
+        DatabaseEmail legacy = contact.getEmails().get(0);
+        var generic = simpleFile(new String[]{"Alex", "Example", legacy.getEmail(), "", ""});
+        var personal = file(new String[]{"First Name", "Last Name", "Email Personal"},
+                new String[]{"Alex", "Example", legacy.getEmail()});
+
+        assertEquals(200, controller.importEventParticipants(1L, generic, "request", "company", "test").getStatusCode().value());
+        assertEquals("personal", legacy.getEmailType());
+        Map<?, ?> preview = previewRow(personal, "company");
+        assertEquals("duplicate", preview.get("status"));
+        assertEquals(legacy.getEmail(), preview.get("personalEmail"));
+        assertTrue(preview.get("warnings").toString().contains("Jika ini email kantor"));
+        assertEquals(200, controller.importEventParticipants(1L, personal, "request", "company", "test").getStatusCode().value());
+        assertEquals("personal", legacy.getEmailType());
+        legacy.setEmailType("company");
+        legacy.setIsCorporate(true);
+        assertEquals(200, controller.importEventParticipants(1L, personal, "request", "company", "test").getStatusCode().value());
+        assertEquals("company", legacy.getEmailType());
+        assertTrue(legacy.getIsCorporate());
+        verify(emails, never()).save(any());
+    }
+
+    @Test void sameDestinationSharedAddressIsNeverRetypedByOfficeImport() throws Exception {
+        typeEvent(1L, DatabaseDestination.COMPANY);
+        Database first = oldContact("Alex", "Example", "team@employer.example", DatabaseDestination.COMPANY);
+        Database second = oldContact("Another", "Employee", "team@employer.example", DatabaseDestination.COMPANY);
+        var upload = file(new String[]{"First Name", "Last Name", "Office Email"},
+                new String[]{"Alex", "Example", "team@employer.example"});
+
+        assertEquals(200, controller.importEventParticipants(1L, upload, "request", "company", "test").getStatusCode().value());
+        assertEquals(1, attendance.size());
+        assertSame(first, attendance.get(0).getDatabase());
+        assertEquals("personal", first.getEmails().get(0).getEmailType());
+        assertEquals("personal", second.getEmails().get(0).getEmailType());
+        verify(emails, never()).save(any());
+    }
+
+    @Test void participantEventKeepsInstitutionalOfficeAliasAsPersonal() throws Exception {
+        typeEvent(1L, DatabaseDestination.PARTICIPANT);
+        var upload = file(new String[]{"Office Email Address", "Personal Email", "Last Name"},
+                new String[]{"alex@campus.ac.id", "alex@personal.example", "Example"});
+
+        Map<?, ?> preview = previewRow(upload, "participant");
+        assertEquals("valid", preview.get("status"));
+        assertFalse(preview.get("warnings").toString().contains("Jika ini email kantor"));
+        assertEquals(200, controller.importEventParticipants(1L, upload, "request", "participant", "test").getStatusCode().value());
+        assertEquals(2, addresses.size());
+        assertTrue(addresses.stream().allMatch(email -> "personal".equals(email.getEmailType()) && !email.getIsCorporate()));
     }
 
     @Test void oppositeDestinationNamesAndAmbiguousContactOwnersDoNotBlockSelectedDestination() throws Exception {

@@ -66,6 +66,9 @@ public class EventController {
     private static final Pattern PIC_PATTERN = Pattern.compile("\\[PIC:\\s*([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern PRE_EVENT_APPROVAL_PATTERN = Pattern.compile("\\[PreEventApproval:\\s*([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern EVENT_IMPORT_EMAIL = Pattern.compile("^[^\\s@,;]+@[^\\s@,;]+\\.[^\\s@,;]+$", Pattern.UNICODE_CHARACTER_CLASS);
+    private static final String[] EVENT_OFFICE_EMAIL_HEADERS = {"company email address", "company email", "office email address",
+            "office email", "email kantor", "email perusahaan"};
+    private static final String[] EVENT_PERSONAL_EMAIL_HEADERS = {"personal email address", "personal email", "email personal", "email pribadi"};
 
 
     @Autowired
@@ -625,15 +628,16 @@ public class EventController {
 
         List<EventParticipant> existingParticipants = new ArrayList<>(eventParticipantRepository.findByEventId(id));
         List<Database> allDatabases = new ArrayList<>(databaseRepository.findAll());
-        List<ImportValidationRowDraft> drafts;
+        EventImportBatch batch;
 
         try {
-            drafts = readEventImportDrafts(file, existingParticipants, allDatabases, destination).rows();
+            batch = readEventImportDrafts(file, existingParticipants, allDatabases, destination);
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of(
                     "message", "Failed to parse import file: " + e.getMessage()
             ));
         }
+        List<ImportValidationRowDraft> drafts = batch.rows();
 
         Map<String, List<EventImportEmailOwnerInfo>> emailOwnersInFile = new LinkedHashMap<>();
         for (ImportValidationRowDraft draft : drafts) {
@@ -746,8 +750,10 @@ public class EventController {
             if (!draft.linkedinUrl().isBlank()) database.setLinkedinUrl(draft.linkedinUrl());
             if (company != null) database.setCompany(company);
             database = databaseRepository.save(database);
-            for (String email : eventImportEmails(draft.companyEmail())) saveImportEmail(database, email, "company", true);
-            for (String email : eventImportEmails(draft.personalEmail())) saveImportEmail(database, email, "personal", false);
+            for (String email : eventImportEmails(draft.companyEmail())) {
+                saveImportEmail(database, email, true, batch.explicitOfficeEmail());
+            }
+            for (String email : eventImportEmails(draft.personalEmail())) saveImportEmail(database, email, false, false);
             }
             Database savedContact = database;
             if (allDatabases.stream().noneMatch(existing -> Objects.equals(existing.getId(), savedContact.getId()))) allDatabases.add(database);
@@ -2107,6 +2113,7 @@ public class EventController {
         boolean participantImport = "participant".equals(destination);
         List<ImportValidationRowDraft> drafts = new ArrayList<>();
         int blankCount = 0;
+        boolean explicitOfficeEmail;
 
         try (InputStream is = file.getInputStream(); Workbook workbook = new XSSFWorkbook(is)) {
             Sheet sheet = workbook.getSheetAt(0);
@@ -2116,7 +2123,9 @@ public class EventController {
             }
 
             Map<String, Integer> headerMap = buildHeaderMap(headerRow);
-            boolean hasImportHeader = hasAnyHeader(headerMap, "first name", "firts name", "nama", "company name", "company", "company email address", "email peserta", "email", "mobile phone");
+            explicitOfficeEmail = hasAnyHeader(headerMap, EVENT_OFFICE_EMAIL_HEADERS);
+            boolean hasImportHeader = explicitOfficeEmail || hasAnyHeader(headerMap, EVENT_PERSONAL_EMAIL_HEADERS)
+                    || hasAnyHeader(headerMap, "first name", "firts name", "nama", "company name", "company", "email peserta", "email", "mobile phone");
 
             for (int rowIndex = hasImportHeader ? 1 : 0; rowIndex <= sheet.getLastRowNum(); rowIndex++) {
                 Row row = sheet.getRow(rowIndex);
@@ -2132,8 +2141,23 @@ public class EventController {
                 if (!participantImport) companyName = cleanCompanyName(companyName);
                 String rawMobilePhone = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 12, "mobile phone", "phone", "no hp", "whatsapp"));
                 String mobilePhone = cleanImportPhone(rawMobilePhone);
-                String companyEmail = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 13, "company email address", "company email", "email", "email peserta"));
-                String personalEmail = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 14, "personal email address", "personal email"));
+                String companyEmail = normalizeImportValue(explicitOfficeEmail
+                        ? getCellByAliases(row, headerMap, EVENT_OFFICE_EMAIL_HEADERS)
+                        : getImportCell(row, headerMap, hasImportHeader, 13, "email", "email peserta"));
+                String personalEmail = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 14, EVENT_PERSONAL_EMAIL_HEADERS));
+                boolean movedPublicEmail = false;
+                if (!participantImport && !companyEmail.isBlank()) {
+                    List<String> officeEmails = eventImportEmails(companyEmail);
+                    List<String> publicEmails = officeEmails.stream().filter(ContactEmailCategory::isPublicPersonalEmail).toList();
+                    if (!publicEmails.isEmpty()) {
+                        movedPublicEmail = true;
+                        companyEmail = String.join("; ", officeEmails.stream()
+                                .filter(email -> !ContactEmailCategory.isPublicPersonalEmail(email)).toList());
+                        Set<String> mergedPersonal = new LinkedHashSet<>(eventImportEmails(personalEmail));
+                        mergedPersonal.addAll(publicEmails);
+                        personalEmail = String.join("; ", mergedPersonal);
+                    }
+                }
                 String salutation = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 4, "salutation"));
                 String position = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 7, "position", "postition", "position level"));
                 String specialityDivision = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 8, "division", "speciality/division", "speciality"));
@@ -2184,7 +2208,19 @@ public class EventController {
                     if (postalCode.codePointCount(0, postalCode.length()) > 20) issues.add("Postal Code maksimal 20 karakter.");
                 }
                 if (firstName.length() > 255 || lastName.length() > 255 || companyName.length() > 255) issues.add("Nama dan perusahaan maksimal 255 karakter");
-                List<String> warnings = mobilePhone.isBlank() ? List.of("Nomor HP/WhatsApp belum diisi; peserta belum bisa ditelepon.") : List.of();
+                List<String> warnings = new ArrayList<>();
+                if (mobilePhone.isBlank()) warnings.add("Nomor HP/WhatsApp belum diisi; peserta belum bisa ditelepon.");
+                if (movedPublicEmail) warnings.add("Email dari penyedia publik dibaca sebagai Email Personal.");
+                if (!participantImport && !personalEmail.isBlank()) {
+                    Set<String> officeAddresses = new HashSet<>(eventImportEmails(companyEmail));
+                    List<String> reviewAddresses = ExcelImportController.getCorporateEmailsInPersonalColumn(personalEmail).stream()
+                            .filter(ContactEmailCategory::isValidEmail)
+                            .filter(email -> !officeAddresses.contains(email)).toList();
+                    if (!reviewAddresses.isEmpty()) {
+                        warnings.add("Cek alamat di Email Personal: " + String.join(", ", reviewAddresses)
+                                + ". Jika ini email kantor, pindahkan ke kolom Email Kantor.");
+                    }
+                }
                 Database existingDatabase = null;
                 try {
                     existingDatabase = findEventImportDatabase(allDatabases, firstName, lastName, companyName, mobilePhone, companyEmail, personalEmail, participantImport);
@@ -2198,6 +2234,14 @@ public class EventController {
                         issues.add("Kontak sudah terdaftar di perusahaan lain; pindahkan perusahaan/cabang melalui Edit kontak sebelum import.");
                     }
                 } catch (IllegalArgumentException conflict) { issues.add(conflict.getMessage()); }
+                if (!participantImport && explicitOfficeEmail && existingDatabase != null && existingDatabase.getEmails() != null
+                        && issues.isEmpty()) {
+                    Set<String> officeAddresses = new HashSet<>(eventImportEmails(companyEmail));
+                    if (existingDatabase.getEmails().stream().filter(this::isLegacyPersonalOfficeEmail)
+                            .anyMatch(email -> officeAddresses.contains(safe(email.getEmail()).trim().toLowerCase(Locale.ROOT)))) {
+                        warnings.add("Alamat di kolom Email Kantor tersimpan sebagai Personal pada profil ini. Import membetulkan kategorinya jika alamat hanya punya satu pemilik.");
+                    }
+                }
                 Database matched = existingDatabase;
                 EventParticipant existingEventParticipant = existingParticipants.stream().filter(participant -> matched != null
                         && participant.getDatabase() != null && Objects.equals(participant.getDatabase().getId(), matched.getId())).findFirst().orElse(null);
@@ -2285,10 +2329,10 @@ public class EventController {
                 }
             }
         }
-        return new EventImportBatch(drafts, blankCount);
+        return new EventImportBatch(drafts, blankCount, explicitOfficeEmail);
     }
 
-    private record EventImportBatch(List<ImportValidationRowDraft> rows, int blankCount) {}
+    private record EventImportBatch(List<ImportValidationRowDraft> rows, int blankCount, boolean explicitOfficeEmail) {}
 
     private List<String> eventImportEmails(String... values) {
         return ExcelImportController.splitEmailTokens(String.join(";", values));
@@ -2583,7 +2627,12 @@ public class EventController {
     }
 
 
-    private void saveImportEmail(Database database, String email, String emailType, boolean corporate) {
+    private boolean isLegacyPersonalOfficeEmail(DatabaseEmail email) {
+        return "personal".equalsIgnoreCase(email.getEmailType()) && !Boolean.TRUE.equals(email.getIsCorporate())
+                && !ContactEmailCategory.isPublicPersonalEmail(email.getEmail());
+    }
+
+    private void saveImportEmail(Database database, String email, boolean corporate, boolean explicitOfficeEmail) {
         String normalizedEmail = safe(email).trim().toLowerCase(Locale.ROOT);
         if (normalizedEmail.isBlank()) {
             return;
@@ -2596,17 +2645,24 @@ public class EventController {
         if (existingEmails.stream().anyMatch(existing -> existing.getDatabase() == null)) {
             throw new IllegalStateException("Pemilik email tidak tersedia; tinjau data sebelum import.");
         }
-        boolean personal = "personal".equalsIgnoreCase(emailType);
-        if ((personal && !existingEmails.isEmpty())
-                || existingEmails.stream().anyMatch(existing -> existing.getDatabase() != null
-                        && existing.getDatabase().getId().equals(database.getId()))) {
+        if (!corporate && !existingEmails.isEmpty()) return;
+
+        DatabaseEmail ownedEmail = existingEmails.stream()
+                .filter(existing -> Objects.equals(existing.getDatabase().getId(), database.getId()))
+                .findFirst().orElse(null);
+        if (ownedEmail != null) {
+            if (explicitOfficeEmail && existingEmails.size() == 1 && isLegacyPersonalOfficeEmail(ownedEmail)) {
+                ownedEmail.setEmailType("company");
+                ownedEmail.setIsCorporate(true);
+                databaseEmailRepository.save(ownedEmail);
+            }
             return;
         }
 
         DatabaseEmail saved = databaseEmailRepository.save(DatabaseEmail.builder()
                 .database(database)
                 .email(normalizedEmail)
-                .emailType(emailType)
+                .emailType(corporate ? "company" : "personal")
                 .isPrimary(corporate)
                 .isVerified(true)
                 .isCorporate(corporate)

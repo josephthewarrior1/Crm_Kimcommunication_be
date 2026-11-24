@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/event-participants")
 public class EventParticipantController {
-    private static final Pattern PIC_PATTERN = Pattern.compile("\\[PIC:\\s*[^\\]]+\\]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PIC_PATTERN = Pattern.compile("\\[PIC:([^\\[\\]\\r\\n]*)\\]", Pattern.CASE_INSENSITIVE);
 
     @Autowired
     private EventParticipantRepository eventParticipantRepository;
@@ -298,12 +298,30 @@ public class EventParticipantController {
         if (request.getPreEventApprovalStatus() != null && !isValidConfirmationStatus(request.getPreEventApprovalStatus())) {
             return ResponseEntity.badRequest().body("Invalid preEventApprovalStatus");
         }
+        String requestedPic = safe(request.getPicName()).trim();
+        boolean releasePic = request.isReleasePic() || "not set".equalsIgnoreCase(requestedPic);
+        boolean transferPic = request.getPicName() != null && !releasePic;
+        if ((request.isReleasePic() && request.getPicName() != null) || (releasePic && request.getNotes() != null)) {
+            return ResponseEntity.badRequest().body("Pelepasan PIC tidak dapat digabung dengan penugasan PIC atau perubahan catatan.");
+        }
+        if (transferPic && requestedPic.isEmpty()) {
+            return ResponseEntity.badRequest().body("Pilih PIC tujuan yang valid.");
+        }
+        List<Long> participantIds = request.getParticipantIds().stream().filter(Objects::nonNull).distinct().toList();
+        if (participantIds.isEmpty()) {
+            return ResponseEntity.badRequest().body("participantIds is required");
+        }
+        if (releasePic || transferPic) {
+            Set<Long> eventIds = currentUser.getAllowedEventIds();
+            eventParticipantRepository.lockParticipantIds(participantIds, securityHelper.hasRole(currentUser, Role.ADMIN),
+                    eventIds == null || eventIds.isEmpty() ? List.of(-1L) : new ArrayList<>(eventIds));
+        }
 
         List<EventParticipant> updatedParticipants = new ArrayList<>();
         List<String> updatedNames = new ArrayList<>();
         int skippedCount = 0;
         List<EventParticipant> selectedParticipants = new ArrayList<>();
-        for (Long participantId : request.getParticipantIds()) {
+        for (Long participantId : participantIds) {
             EventParticipant participant = eventParticipantRepository.findById(participantId).orElse(null);
             if (participant == null) {
                 skippedCount++;
@@ -318,6 +336,20 @@ public class EventParticipantController {
                 continue;
             }
             selectedParticipants.add(participant);
+        }
+
+        Map<Long, String> destinationNames = new LinkedHashMap<>();
+        if (transferPic && !selectedParticipants.isEmpty()) {
+            List<AppUser> picUsers = userRepository.findAll().stream()
+                    .filter(user -> securityHelper.hasAnyRole(user, Role.ADMIN, Role.MANAGER))
+                    .toList();
+            for (Long eventId : selectedParticipants.stream().map(row -> row.getEvent().getId()).distinct().toList()) {
+                String destination = resolveTransferPic(picUsers, eventId, requestedPic);
+                if (destination == null) {
+                    return ResponseEntity.badRequest().body("PIC tujuan harus unik dan punya akses sebagai PIC di event peserta.");
+                }
+                destinationNames.put(eventId, destination);
+            }
         }
 
         for (EventParticipant participant : selectedParticipants) {
@@ -384,8 +416,10 @@ public class EventParticipantController {
             if (request.getNotes() != null) {
                 participant.setNotes(protectedApprovalNotes(participant, request.getNotes()));
             }
-            if (request.getPicName() != null) {
-                participant.setNotes(setPic(participant.getNotes(), request.getPicName()));
+            if (releasePic) {
+                participant.setNotes(setPic(participant.getNotes(), ""));
+            } else if (transferPic) {
+                participant.setNotes(setPic(participant.getNotes(), destinationNames.get(participant.getEvent().getId())));
             }
 
             EventParticipant savedParticipant = eventParticipantRepository.save(participant);
@@ -730,6 +764,7 @@ public class EventParticipantController {
         private String timeline;
         private String notes;
         private String picName;
+        private boolean releasePic;
     }
 
     private boolean isViewer(AppUser user) {
@@ -937,10 +972,32 @@ public class EventParticipantController {
         }
         java.util.regex.Matcher matcher = PIC_PATTERN.matcher(notes);
         if (matcher.find()) {
-            String raw = matcher.group();
-            return raw.replaceAll("(?i)^\\[PIC:\\s*", "").replaceAll("\\]$", "").trim();
+            return matcher.group(1).trim();
         }
         return "";
+    }
+
+    private String resolveTransferPic(List<AppUser> picUsers, Long eventId, String requestedPic) {
+        List<AppUser> eligible = picUsers.stream()
+                .filter(user -> user.getAllowedEventIds() != null && user.getAllowedEventIds().contains(eventId))
+                .toList();
+        List<AppUser> matches = eligible.stream().filter(user -> matchesPicName(user, requestedPic)).toList();
+        if (matches.size() != 1) {
+            return null;
+        }
+        AppUser recipient = matches.get(0);
+        String name = safe(recipient.getFullName()).trim();
+        if (name.isEmpty()) name = safe(recipient.getUsername()).trim();
+        if (name.isEmpty() || "admin".equalsIgnoreCase(name) || "not set".equalsIgnoreCase(name)
+                || name.indexOf('[') >= 0 || name.indexOf(']') >= 0 || name.indexOf('\r') >= 0 || name.indexOf('\n') >= 0) {
+            return null;
+        }
+        String canonical = name;
+        return eligible.stream().anyMatch(user -> user != recipient && matchesPicName(user, canonical)) ? null : canonical;
+    }
+
+    private boolean matchesPicName(AppUser user, String name) {
+        return name.equalsIgnoreCase(safe(user.getFullName()).trim()) || name.equalsIgnoreCase(safe(user.getUsername()).trim());
     }
 
     private boolean hasOnlyConfirmationStatus(
@@ -997,18 +1054,8 @@ public class EventParticipantController {
     }
 
     private String setPic(String notes, String picName) {
-        String safePic = picName == null ? "" : picName.trim();
-        String cleanNotes = notes == null ? "" : notes.trim();
-        if (safePic.isEmpty()) {
-            return cleanNotes;
-        }
-        if (cleanNotes.isEmpty()) {
-            return "[PIC: " + safePic + "]";
-        }
-        if (PIC_PATTERN.matcher(cleanNotes).find()) {
-            return cleanNotes.replaceAll("(?i)\\[PIC:\\s*[^\\]]+\\]", "[PIC: " + safePic + "]");
-        }
-        return "[PIC: " + safePic + "] " + cleanNotes;
+        String cleanNotes = PIC_PATTERN.matcher(safe(notes)).replaceAll("").trim();
+        return picName.isEmpty() ? cleanNotes : ("[PIC: " + picName + "] " + cleanNotes).trim();
     }
 
     private String setPreEventApprovalStatus(String notes, String status) {
@@ -1095,7 +1142,8 @@ public class EventParticipantController {
         if (request.getProjectInfo() != null) fields.add("project info");
         if (request.getTimeline() != null) fields.add("timeline");
         if (request.getNotes() != null) fields.add("notes");
-        if (request.getPicName() != null) fields.add("PIC");
+        if (request.isReleasePic() || "not set".equalsIgnoreCase(safe(request.getPicName()).trim())) fields.add("Lepas PIC");
+        else if (request.getPicName() != null) fields.add("PIC");
         return fields.isEmpty() ? "tidak ada field terdeteksi" : String.join(", ", fields);
     }
 

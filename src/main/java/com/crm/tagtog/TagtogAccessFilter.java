@@ -35,6 +35,8 @@ public class TagtogAccessFilter extends OncePerRequestFilter {
             if (path.equals("/api/auth/login") || path.equals("/api/auth/register")
                     || path.matches("/api/users/[^/]+/password(/.*)?") || path.startsWith("/api/dev"))
                 throw new TagtogException(403, "CENTRAL_LOGIN_REQUIRED", "Use TAGTOG to manage your login");
+            if (config.roleManagementEnabled && isNativePermissionWrite(request.getMethod(), path))
+                throw new TagtogException(403, "CRM_MANAGEMENT_CENTRALIZED", "Manage CRM permissions in TAGTOG");
             if (!exempt(request.getMethod(), path))
                 service.authorize(TagtogService.bearer(request.getHeader("Authorization")), request.getMethod(), path);
             response.setHeader("Cache-Control", "no-store");
@@ -44,7 +46,15 @@ public class TagtogAccessFilter extends OncePerRequestFilter {
         }
         chain.doFilter(request, response);
     }
+    private boolean isNativePermissionWrite(String method, String path) {
+        return ("PUT".equals(method) && path.matches("/api/users/[^/]+/(profile|role|allowed-events)/?"))
+                || (("PUT".equals(method) || "DELETE".equals(method)) && path.matches("/api/tagtog/admin/links/[^/]+/?"))
+                || ("DELETE".equals(method) && path.matches("/api/users/[^/]+/?"));
+    }
+
     private boolean exempt(String method, String path) {
+        if (("GET".equals(method) || "PUT".equals(method))
+                && path.matches("/api/tagtog/management/users/[^/]+/(account|permissions)")) return true;
         if ("POST".equals(method) && (path.equals("/api/tagtog/exchange") || path.equals("/api/auth/logout"))) return true;
         // Mapping endpoints have their own live IAM SUPER_ADMIN checks.
         if (path.startsWith("/api/tagtog/admin/")) return true;

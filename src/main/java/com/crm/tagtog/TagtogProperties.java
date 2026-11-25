@@ -14,6 +14,10 @@ public class TagtogProperties {
     /** This process, database and file directory belong to exactly one company. */
     @Value("${tagtog.company-id:${TAGTOG_COMPANY_ID:0}}") public Long companyId = 0L;
 
+    @Value("${tagtog.role-management.enabled:${TAGTOG_ROLE_MANAGEMENT_ENABLED:false}}") public boolean roleManagementEnabled;
+    @Value("${tagtog.role-management.secret:${TAGTOG_ROLE_MANAGEMENT_SECRET:}}") public String roleManagementSecret;
+    @Value("${tagtog.role-management.dataset-id:${TAGTOG_ROLE_MANAGEMENT_DATASET_ID:}}") public String roleManagementDatasetId;
+
     void requireEnabled() {
         if (!enabled) throw new TagtogException(404, "TAGTOG_DISABLED", "TAGTOG login is disabled");
         if (clientSecret == null || clientSecret.length() < 32 || issuer == null || issuer.isBlank()

@@ -1,0 +1,211 @@
+package com.crm.tagtog;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class TagtogAccountManagementService {
+    private static final Pattern EMAIL = Pattern.compile("[^\\s@]+@[^\\s@]+\\.[^\\s@]+");
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String NATIVE_COLUMNS = "u.id, u.username, u.email, u.full_name";
+    private final JdbcTemplate db;
+    private final TagtogRoleManagementService guard;
+    private final TagtogProperties config;
+
+    public TagtogAccountManagementService(JdbcTemplate db, TagtogRoleManagementService guard, TagtogProperties config) {
+        this.db = db;
+        this.guard = guard;
+        this.config = config;
+    }
+
+    public record Option(String value, String label) {}
+    public record Field(String key, String label, String type, List<Option> options, Integer maxLength, String hint) {}
+    public record Account(boolean linked, String version, List<Field> fields, Map<String, Object> values) {}
+    private record Native(long id, String username, String email, String name) {}
+    private record Link(Native user, boolean suspended, String revision) {}
+    private record Identity(String email, String name) {}
+    private record Snapshot(Account document, Link link, List<Native> available) {}
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Account read(String auth, String company, String actor, String subject, String encodedEmail) {
+        authorize(auth, company, actor, subject);
+        return snapshot(subject, targetEmail(encodedEmail), false).document();
+    }
+
+    @Transactional
+    public Account save(String auth, String company, String actor, String subject, String encodedEmail, JsonNode body) {
+        long actorId = authorize(auth, company, actor, subject);
+        if (body == null || !body.isObject() || body.size() != 3 || !body.path("values").isObject()
+                || !body.path("version").isTextual() || !body.path("identity").isObject() || body.path("identity").size() != 2) throw invalid();
+        JsonNode values = body.get("values");
+        JsonNode identity = body.get("identity");
+        var email = text(identity, "email").toLowerCase(Locale.ROOT);
+        if (!EMAIL.matcher(email).matches() || !email.equals(targetEmail(encodedEmail))) throw invalid();
+        var central = new Identity(email, text(identity, "fullName"));
+        // Same-instance lifecycle operations are rare and can race across multiple subjects claiming a single native identity.
+        db.query("SELECT pg_advisory_xact_lock(185109003, 1)", rs -> { });
+        Snapshot previous = snapshot(subject, email, true);
+        if (!previous.document().version().equals(body.path("version").textValue())) throw stale();
+        if (values.size() != previous.document().values().size()
+                || !previous.document().values().keySet().stream().allMatch(values::has)) throw invalid();
+
+        String action = text(values, "accountAction");
+        long nativeId;
+        if (previous.link() == null) {
+            nativeId = provision(subject, values, action, central, previous.available());
+            if (nativeId == 0) return previous.document();
+        } else {
+            Link link = previous.link();
+            nativeId = link.user().id();
+            if (!values.path("enabled").isBoolean()) throw invalid();
+            String username = text(values, "username");
+            boolean enabled = values.get("enabled").booleanValue();
+            if (action.equals("unlink")) {
+                if (enabled == link.suspended() || !username.equals(link.user().username())) throw invalid();
+                db.update("DELETE FROM public.tagtog_identity_links WHERE issuer=? AND subject=?", config.issuer, subject);
+            } else {
+                if (!action.equals("keep") && !action.equals("sync")) throw invalid();
+                boolean sync = action.equals("sync");
+                Native old = link.user();
+                String nextEmail = sync ? central.email() : old.email();
+                String nextName = sync ? central.name() : old.name();
+                boolean profileChanged = !old.username().equals(username) || !Objects.equals(old.email(), nextEmail) || !Objects.equals(old.name(), nextName);
+                if (!profileChanged && enabled != link.suspended()) return previous.document();
+                if (profileChanged) {
+                    db.update("UPDATE public.app_users SET username=?, email=?, full_name=? WHERE id=?", username, nextEmail, nextName, nativeId);
+                }
+                db.update("UPDATE public.tagtog_identity_links SET management_suspended=?, link_version=?, updated_at=CURRENT_TIMESTAMP WHERE issuer=? AND subject=?",
+                        !enabled, UUID.randomUUID().toString(), config.issuer, subject);
+            }
+        }
+        db.update("INSERT INTO public.tagtog_crm_account_changes(issuer,subject,native_id,actor_subject,action) VALUES (?,?,?,?,?)",
+                config.issuer, subject, nativeId, actorId, action);
+        return snapshot(subject, email, false).document();
+    }
+
+    private long authorize(String auth, String company, String actor, String subject) {
+        long actorId = guard.authorize(auth, company, actor);
+        if (actorId == TagtogRoleManagementService.positiveId(subject)) {
+            throw new TagtogException(403, "CRM_SELF_MANAGEMENT_DENIED", "Select a member of the CRM company");
+        }
+        guard.requireOwnedDataset();
+        return actorId;
+    }
+
+    private long provision(String subject, JsonNode values, String action, Identity identity, List<Native> available) {
+        if (!values.path("confirmLink").isBoolean()) throw invalid();
+        boolean confirmed = values.get("confirmLink").booleanValue();
+        String selected = text(values, "nativeUserId");
+        long nativeId;
+        if (action.equals("pending") && selected.equals("none") && !confirmed) return 0;
+        if (action.equals("create") && selected.equals("none") && !confirmed) {
+            if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT FROM public.app_users WHERE lower(btrim(email))=?)",
+                    Boolean.class, identity.email()))) throw collision();
+            // The legacy column is required. A disabled password marker cannot match any bcrypt login.
+            nativeId = db.queryForObject("INSERT INTO public.app_users(username,email,full_name,password,created_at) VALUES (?,?,?,'!tagtog-sso!',CURRENT_TIMESTAMP) RETURNING id",
+                    Long.class, "tagtog-" + subject, identity.email(), identity.name());
+            db.update("INSERT INTO public.user_roles(user_id,role) VALUES (?,'USER')", nativeId);
+        } else if (action.equals("link") && confirmed) {
+            long selectedId = TagtogRoleManagementService.positiveId(selected);
+            Native nativeUser = available.stream().filter(row -> row.id() == selectedId).findFirst().orElseThrow(TagtogAccountManagementService::collision);
+            String nativeEmail = nativeUser.email() == null ? "" : nativeUser.email().strip().toLowerCase(Locale.ROOT);
+            if (EMAIL.matcher(nativeEmail).matches() && !nativeEmail.equals(identity.email())) throw collision();
+            if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT FROM public.app_users WHERE id<>? AND lower(btrim(email))=?)",
+                    Boolean.class, selectedId, identity.email()))) throw collision();
+            nativeId = selectedId;
+        } else throw invalid();
+        db.update("INSERT INTO public.tagtog_identity_links (issuer,subject,crm_user_id,link_version,updated_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)",
+                config.issuer, subject, nativeId, UUID.randomUUID().toString());
+        return nativeId;
+    }
+
+    private Snapshot snapshot(String subject, String email, boolean lock) {
+        String linkedSql = "SELECT " + NATIVE_COLUMNS + ",l.management_suspended,l.link_version FROM public.tagtog_identity_links l "
+                + "JOIN public.app_users u ON u.id=l.crm_user_id WHERE l.issuer=? AND l.subject=?" + (lock ? " FOR UPDATE OF l,u" : "");
+        List<Link> links = db.query(linkedSql, (rs, n) -> new Link(new Native(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4)),
+                rs.getBoolean(5),rs.getString(6)), config.issuer, subject);
+        Link link = links.isEmpty() ? null : links.get(0);
+        List<Native> available = link != null ? List.of() : db.query("SELECT " + NATIVE_COLUMNS + " FROM public.app_users u WHERE NOT EXISTS "
+                + "(SELECT FROM public.tagtog_identity_links l WHERE l.crm_user_id=u.id) AND (lower(btrim(u.email))=? OR nullif(btrim(u.email),'') IS NULL "
+                + "OR (position('@' IN u.username)=0 AND lower(btrim(u.email))=lower(btrim(u.username)))) ORDER BY u.id",
+                (rs, n) -> new Native(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4)), email);
+        Long history = db.queryForObject("SELECT COALESCE(max(id),0) FROM public.tagtog_crm_account_changes WHERE issuer=? AND subject=?",
+                Long.class, config.issuer, subject);
+        String version;
+        try {
+            String data = JSON.writeValueAsString(new Object[]{config.roleManagementDatasetId,config.issuer,subject,email,history,link,available});
+            version = HexFormat.of().formatHex(TagtogRoleManagementService.hash(data));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Invalid CRM account snapshot", e);
+        }
+        if (link == null) {
+            List<Option> candidates = new ArrayList<>();
+            candidates.add(new Option("none", "Pilih akun CRM"));
+            for (Native user : available) {
+                String identifier = user.email() == null || user.email().isBlank() ? user.username() : user.email();
+                candidates.add(new Option(Long.toString(user.id()), user.username() + " · " + identifier + " · #" + user.id()));
+            }
+            List<Field> fields = List.of(select("accountAction", "Tindakan", List.of(
+                    new Option("pending", "Pilih tindakan"), new Option("create", "Buat akun CRM staf"), new Option("link", "Tautkan akun CRM yang ada"))),
+                    select("nativeUserId", "Akun CRM lama", candidates),
+                    new Field("confirmLink","Saya sudah memeriksa pemilik akun CRM yang dipilih","toggle",null,null,null));
+            return new Snapshot(new Account(false,version,fields,Map.of("accountAction","pending","nativeUserId","none","confirmLink",false)),null,available);
+        }
+        List<Field> fields = List.of(
+                select("accountAction","Tindakan",List.of(new Option("keep","Kelola akun"), new Option("sync","Samakan nama dan email dengan TAGTOG"),
+                        new Option("unlink","Lepas tautan dari akun CRM"))),
+                new Field("username","Username CRM","text",null,255,null),
+                new Field("enabled","Akses akun CRM aktif","toggle",null,null,"Menonaktifkan akses mempertahankan peran, kontak, dan event."));
+        return new Snapshot(new Account(true,version,fields,Map.of("accountAction","keep","username",link.user().username(),"enabled",!link.suspended())),link,available);
+    }
+
+    private static Field select(String key, String label, List<Option> options) {
+        return new Field(key, label, "select", options, null, null);
+    }
+
+    private static String targetEmail(String encoded) {
+        if (encoded == null || !encoded.matches("[A-Za-z0-9_-]{3,1024}")) throw invalid();
+        try {
+            byte[] bytes = Base64.getUrlDecoder().decode(encoded);
+            String value = new String(bytes, StandardCharsets.UTF_8).strip().toLowerCase(Locale.ROOT);
+            if (value.length() > 255 || value.indexOf('\uFFFD') >= 0 || !EMAIL.matcher(value).matches()
+                    || value.codePoints().anyMatch(Character::isISOControl)) throw invalid();
+            return value;
+        } catch (IllegalArgumentException error) {
+            throw invalid();
+        }
+    }
+
+    private static String text(JsonNode node, String key) {
+        JsonNode entry = node.path(key);
+        if (!entry.isTextual()) throw invalid();
+        String value = entry.textValue().strip();
+        if (value.isEmpty() || value.length() > 255 || value.codePoints().anyMatch(Character::isISOControl)) throw invalid();
+        return value;
+    }
+
+    static TagtogException collision() {
+        return new TagtogException(422, "CRM_ACCOUNT_CONFLICT", "Choose an unoccupied matching CRM account or another username");
+    }
+    private static TagtogException invalid() {
+        return new TagtogException(422, "CRM_ACCOUNT_INPUT_INVALID", "Check the CRM account action, selected account, and confirmation");
+    }
+    private static TagtogException stale() {
+        return new TagtogException(409, "CRM_ACCOUNT_STALE", "CRM accounts changed. Reload before saving");
+    }
+}

@@ -59,6 +59,8 @@ databaseChangeLog:
   - include:
       file: db/changelog/changes/changelog-crm-tagtog-company-session.yml
   - include:
+      file: db/changelog/changes/changelog-crm-tagtog-managed-accounts.yml
+  - include:
       file: db/changelog/changes/changelog-crm-project-connector.yml
   - include:
       file: db/changelog/changes/changelog-crm-project-connector-destinations.yml

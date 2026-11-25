@@ -15,5 +15,6 @@ public class TagtogIdentityLink {
     @Column(nullable = false, length = 64) private String subject;
     @Column(name = "crm_user_id", nullable = false) private Long crmUserId;
     @Column(name = "link_version", nullable = false, length = 36) private String linkVersion;
+    @Column(name = "management_suspended", nullable = false) private boolean managementSuspended;
     @Column(name = "updated_at", nullable = false) private Instant updatedAt;
 }

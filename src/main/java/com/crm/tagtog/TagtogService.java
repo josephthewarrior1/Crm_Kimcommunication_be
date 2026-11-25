@@ -51,6 +51,7 @@ public class TagtogService {
         TagtogCompanyScope.requireAccess(config, access);
         var link = identities.findByIssuerAndSubject(config.issuer, subject).orElseThrow(() ->
                 new TagtogException(409, "CRM_IDENTITY_UNMAPPED", "Ask a TAGTOG administrator to link your existing CRM account"));
+        if (link.isManagementSuspended()) throw unavailableUser();
         AppUser user = users.findById(link.getCrmUserId()).orElseThrow(TagtogService::unavailableUser);
         requireLocalUser(user);
         requireDedicatedServiceUser(user, TagtogServiceScope.parse(access, config.companyId));
@@ -89,7 +90,7 @@ public class TagtogService {
                 || !Objects.equals(config.companyId, session.getTagtogCompanyId())) throw loginRequired();
         requireLocalUser(session.getUser());
         var link = identities.findByIssuerAndSubject(config.issuer, session.getTagtogSubject()).orElseThrow(TagtogService::loginRequired);
-        if (!Objects.equals(link.getCrmUserId(), session.getUser().getId()) || !Objects.equals(link.getLinkVersion(), session.getTagtogMappingVersion())) throw loginRequired();
+        if (link.isManagementSuspended() || !Objects.equals(link.getCrmUserId(), session.getUser().getId()) || !Objects.equals(link.getLinkVersion(), session.getTagtogMappingVersion())) throw loginRequired();
         JsonNode access = iam.check(session.getTagtogSubject(), session.getTagtogSessionId());
         requirePermission(access, session.getTagtogSubject(), "GET", "/api/auth/me");
         TagtogCompanyScope.requireAccess(config, access);

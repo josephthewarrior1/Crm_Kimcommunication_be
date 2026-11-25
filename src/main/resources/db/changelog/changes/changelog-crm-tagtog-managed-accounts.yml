@@ -1,0 +1,18 @@
+databaseChangeLog:
+  - changeSet:
+      id: crm-tagtog-managed-accounts-v1
+      author: tagtog
+      changes:
+        - sql:
+            sql: |
+              ALTER TABLE public.tagtog_identity_links ADD COLUMN management_suspended BOOLEAN NOT NULL DEFAULT FALSE;
+              CREATE TABLE public.tagtog_crm_account_changes (
+                id BIGSERIAL PRIMARY KEY,
+                issuer VARCHAR(255) NOT NULL,
+                subject VARCHAR(64) NOT NULL,
+                native_id BIGINT NOT NULL,
+                actor_subject BIGINT NOT NULL,
+                action VARCHAR(16) NOT NULL,
+                changed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+              );
+              CREATE INDEX ix_tagtog_crm_account_subject ON public.tagtog_crm_account_changes(issuer,subject,id);

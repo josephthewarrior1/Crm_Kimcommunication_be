@@ -1,0 +1,23 @@
+databaseChangeLog:
+  - changeSet:
+      id: crm-tagtog-native-account-lock-v1
+      author: tagtog
+      dbms: postgresql
+      changes:
+        - sql:
+            splitStatements: false
+            sql: |
+              CREATE FUNCTION public.crm_tagtog_lock_native_users() RETURNS void
+                LANGUAGE plpgsql SECURITY DEFINER
+                SET search_path = pg_catalog, pg_temp
+                SET lock_timeout = '5s'
+              AS $crm_lock$
+              BEGIN
+                LOCK TABLE public.app_users IN SHARE ROW EXCLUSIVE MODE;
+              END;
+              $crm_lock$;
+        - sql:
+            sql: REVOKE ALL ON FUNCTION public.crm_tagtog_lock_native_users() FROM PUBLIC;
+      rollback:
+        - sql:
+            sql: DROP FUNCTION public.crm_tagtog_lock_native_users();

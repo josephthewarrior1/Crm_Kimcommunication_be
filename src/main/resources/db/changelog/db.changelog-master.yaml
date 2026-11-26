@@ -68,3 +68,5 @@ databaseChangeLog:
       file: db/changelog/changes/changelog-crm-source-registration-time.yml
   - include:
       file: db/changelog/changes/changelog-crm-user-sequence.yml
+  - include:
+      file: db/changelog/changes/changelog-crm-native-account-lock.yml

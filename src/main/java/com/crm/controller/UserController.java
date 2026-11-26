@@ -169,6 +169,8 @@ public class UserController {
     public ResponseEntity<?> deleteUser(
             @PathVariable Long id,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        if (tagtogConfig != null && tagtogConfig.enabled)
+            return managedIdentity();
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
             return ResponseEntity.status(401).body("Unauthorized");
@@ -215,6 +217,8 @@ public class UserController {
             @PathVariable Long id,
             @RequestBody UpdateProfileRequest request,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        if (tagtogConfig != null && tagtogConfig.enabled)
+            return managedIdentity();
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
             return ResponseEntity.status(401).body("Unauthorized");
@@ -255,6 +259,12 @@ public class UserController {
             saved.setPassword(null);
             return ResponseEntity.ok(saved);
         }).orElse(ResponseEntity.notFound().build());
+    }
+
+    private static ResponseEntity<?> managedIdentity() {
+        return ResponseEntity.status(403).body(Map.of(
+                "error", "CENTRAL_LOGIN_REQUIRED",
+                "message", "Kelola profil dan status akun staf melalui TAGTOG"));
     }
 
     @lombok.Data

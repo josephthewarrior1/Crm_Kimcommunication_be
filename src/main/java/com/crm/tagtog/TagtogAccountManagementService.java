@@ -112,7 +112,7 @@ public class TagtogAccountManagementService {
     public Map<String, Object> onboard(String subject, TagtogIamClient.StaffIdentity staff, Long requestedNativeId) {
         db.query("SELECT pg_advisory_xact_lock(185109003, 1)", rs -> {});
         // Serialize with native profile edits as well as central imports while validating a normalized email.
-        db.execute("LOCK TABLE public.app_users IN SHARE ROW EXCLUSIVE MODE");
+        db.query("SELECT public.crm_tagtog_lock_native_users()", rs -> {});
         var links = db.query("""
                 SELECT l.crm_user_id, NOT l.management_suspended AND EXISTS
                     (SELECT FROM public.user_roles r WHERE r.user_id=l.crm_user_id) AS active

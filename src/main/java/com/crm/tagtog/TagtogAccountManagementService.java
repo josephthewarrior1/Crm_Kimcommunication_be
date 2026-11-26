@@ -107,6 +107,48 @@ public class TagtogAccountManagementService {
         return actorId;
     }
 
+    /** Native roles remain owned by CRM. The caller has already resolved the target and administrator with IAM. */
+    @Transactional
+    public Map<String, Object> onboard(String subject, TagtogIamClient.StaffIdentity staff, Long requestedNativeId) {
+        db.query("SELECT pg_advisory_xact_lock(185109003, 1)", rs -> {});
+        // Serialize with native profile edits as well as central imports while validating a normalized email.
+        db.execute("LOCK TABLE public.app_users IN SHARE ROW EXCLUSIVE MODE");
+        var links = db.query("""
+                SELECT l.crm_user_id, NOT l.management_suspended AND EXISTS
+                    (SELECT FROM public.user_roles r WHERE r.user_id=l.crm_user_id) AS active
+                FROM public.tagtog_identity_links l WHERE l.issuer=? AND l.subject=? FOR UPDATE
+                """, (rs, index) -> Map.<String,Object>of("subject", subject, "crmUserId", rs.getLong(1),
+                        "active", rs.getBoolean(2)), config.issuer, subject);
+        if (!links.isEmpty()) {
+            if (requestedNativeId != null && !requestedNativeId.equals(links.get(0).get("crmUserId"))) throw staffLinkConflict();
+            return links.get(0);
+        }
+        var matches = db.queryForList("SELECT id FROM public.app_users WHERE lower(btrim(email))=? ORDER BY id",
+                Long.class, staff.email());
+        long id;
+        if (matches.isEmpty()) {
+            if (requestedNativeId != null) throw staffLinkConflict();
+            id = createStaffUser(subject, new Identity(staff.email(), staff.name()));
+        } else {
+            if (matches.size() != 1) throw staffLinkConflict();
+            id = matches.get(0);
+            if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT FROM public.tagtog_identity_links WHERE crm_user_id=?)",
+                    Boolean.class, id))) throw staffLinkConflict();
+            if (requestedNativeId == null) return Map.of("subject", subject, "state", "review", "candidateId", id);
+            if (requestedNativeId != id) throw staffLinkConflict();
+        }
+        linkNative(subject, id);
+        db.update("INSERT INTO public.tagtog_crm_account_changes(issuer,subject,native_id,actor_subject,action) VALUES (?,?,?,?,?)",
+                config.issuer, subject, id, staff.actorId(), matches.isEmpty() ? "create" : "link");
+        boolean active = Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT FROM public.user_roles WHERE user_id=?)",
+                Boolean.class, id));
+        return Map.of("subject", subject, "crmUserId", id, "active", active);
+    }
+
+    private static TagtogException staffLinkConflict() {
+        return new TagtogException(409, "CRM_LINK_CONFLICT", "Review the existing native CRM account before linking");
+    }
+
     private long provision(String subject, JsonNode values, String action, Identity identity, List<Native> available) {
         if (!values.path("confirmLink").isBoolean()) throw invalid();
         boolean confirmed = values.get("confirmLink").booleanValue();
@@ -116,10 +158,7 @@ public class TagtogAccountManagementService {
         if (action.equals("create") && selected.equals("none") && !confirmed) {
             if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT FROM public.app_users WHERE lower(btrim(email))=?)",
                     Boolean.class, identity.email()))) throw collision();
-            // The legacy column is required. A disabled password marker cannot match any bcrypt login.
-            nativeId = db.queryForObject("INSERT INTO public.app_users(username,email,full_name,password,created_at) VALUES (?,?,?,'!tagtog-sso!',CURRENT_TIMESTAMP) RETURNING id",
-                    Long.class, "tagtog-" + subject, identity.email(), identity.name());
-            db.update("INSERT INTO public.user_roles(user_id,role) VALUES (?,'USER')", nativeId);
+            nativeId = createStaffUser(subject, identity);
         } else if (action.equals("link") && confirmed) {
             long selectedId = TagtogRoleManagementService.positiveId(selected);
             Native nativeUser = available.stream().filter(row -> row.id() == selectedId).findFirst().orElseThrow(TagtogAccountManagementService::collision);
@@ -129,9 +168,21 @@ public class TagtogAccountManagementService {
                     Boolean.class, selectedId, identity.email()))) throw collision();
             nativeId = selectedId;
         } else throw invalid();
+        linkNative(subject, nativeId);
+        return nativeId;
+    }
+
+    private long createStaffUser(String subject, Identity identity) {
+        // The native login column is required for legacy data. This marker cannot match a bcrypt password.
+        long nativeId = db.queryForObject("INSERT INTO public.app_users(username,email,full_name,password,created_at) VALUES (?,?,?,'!tagtog-sso!',CURRENT_TIMESTAMP) RETURNING id",
+                Long.class, "tagtog-" + subject, identity.email(), identity.name());
+        db.update("INSERT INTO public.user_roles(user_id,role) VALUES (?,'USER')", nativeId);
+        return nativeId;
+    }
+
+    private void linkNative(String subject, long nativeId) {
         db.update("INSERT INTO public.tagtog_identity_links (issuer,subject,crm_user_id,link_version,updated_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)",
                 config.issuer, subject, nativeId, UUID.randomUUID().toString());
-        return nativeId;
     }
 
     private Snapshot snapshot(String subject, String email, boolean lock) {

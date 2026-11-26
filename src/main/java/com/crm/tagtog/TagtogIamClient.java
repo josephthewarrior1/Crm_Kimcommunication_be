@@ -9,6 +9,7 @@ import org.springframework.web.client.RestClientResponseException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Map;
 
 /** Server-to-server IAM calls; no IAM token is persisted in CRM. */
@@ -36,6 +37,10 @@ public class TagtogIamClient {
     }
 
     public void requireSuperAdmin(String authorization) {
+        platformAdministrator(authorization);
+    }
+
+    private JsonNode platformAdministrator(String authorization) {
         config.requireEnabled();
         if (authorization == null || !authorization.startsWith("Bearer ") || authorization.length() > 8192)
             throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "Central administrator login required");
@@ -49,10 +54,46 @@ public class TagtogIamClient {
             if (!admin || !access.path("active").asBoolean(false) || !access.path("hasSystemAccess").asBoolean(false)
                     || !access.path("platformAdmin").asBoolean(false) || !access.path("companyId").isNull())
                 throw new TagtogException(403, "CENTRAL_ADMIN_REQUIRED", "Central SUPER_ADMIN role required");
+            return user;
         } catch (TagtogException ex) { throw ex;
         } catch (RestClientResponseException ex) {
             if (ex.getStatusCode().is4xxClientError())
                 throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "Central administrator login required");
+            throw unavailable();
+        } catch (RuntimeException ex) { throw unavailable(); }
+    }
+
+    public record StaffIdentity(long actorId, String email, String name) {}
+
+    public StaffIdentity crmStaff(String authorization, String subject) {
+        JsonNode admin = platformAdministrator(authorization);
+        long actor = admin.path("id").asLong(0);
+        if (actor < 1 || String.valueOf(actor).equals(subject)) {
+            throw new TagtogException(403, "CENTRAL_ADMIN_REQUIRED", "Select a company staff member");
+        }
+        try {
+            JsonNode staff = unwrap(http.get().uri(endpoint("/api/users/" + subject
+                    + "/staff-entitlements?companyId=" + config.companyId)).header(HttpHeaders.AUTHORIZATION, authorization)
+                    .retrieve().body(JsonNode.class));
+            TagtogCompanyScope.requireAccess(config, staff);
+            boolean enabled = false;
+            for (JsonNode app : staff.path("applications")) {
+                if (app.isTextual() && "CRM".equals(app.textValue())) enabled = true;
+            }
+            if (!subject.equals(staff.path("subject").textValue()) || !enabled) {
+                throw new TagtogException(403, "CRM_STAFF_NOT_ENTITLED", "Staff member has no CRM access");
+            }
+            String email = staff.path("email").asText("").strip().toLowerCase(Locale.ROOT);
+            String name = staff.path("fullName").asText("").strip();
+            if (email.length() > 255 || !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+") || name.isEmpty() || name.length() > 255) {
+                throw new TagtogException(422, "CRM_STAFF_IDENTITY_INVALID", "Check the staff name and email in TAGTOG");
+            }
+            return new StaffIdentity(actor, email, name);
+        } catch (TagtogException ex) { throw ex;
+        } catch (RestClientResponseException ex) {
+            int status = ex.getStatusCode().value();
+            if (status == 401 || status == 403 || status == 404)
+                throw new TagtogException(status, "CRM_STAFF_NOT_ENTITLED", "TAGTOG could not verify CRM staff access");
             throw unavailable();
         } catch (RuntimeException ex) { throw unavailable(); }
     }

@@ -167,29 +167,27 @@ public class EventController {
                         .thenComparing(Event::getId, Comparator.reverseOrder()))
                 .collect(Collectors.toList());
 
-        Map<Long, List<EventParticipant>> participantsByEventId = eventParticipantRepository.findAll().stream()
-                .filter(participant -> participant.getEvent() != null && participant.getEvent().getId() != null)
-                .collect(Collectors.groupingBy(participant -> participant.getEvent().getId()));
-
         List<Event> items = filteredEvents.stream()
                 .skip((long) (safePage - 1) * safeSize)
                 .limit(safeSize)
-                .map(event -> {
-                    List<EventParticipant> eventParticipants = participantsByEventId.getOrDefault(event.getId(), List.of());
-                    long registeredCount = eventParticipants.stream().filter(this::isRegisteredParticipant).count();
-                    long onLocationCount = eventParticipants.stream()
-                            .filter(participant -> "on_location".equals(getHariHStatus(participant))
-                                    || (participant.getAttendanceStatus() != null
-                                    && "attended".equalsIgnoreCase(participant.getAttendanceStatus().name())))
-                            .count();
-                    int targetParticipants = event.getTargetParticipants() != null ? event.getTargetParticipants() : 0;
-
-                    event.setRegisteredCount((int) registeredCount);
-                    event.setOnLocationCount((int) onLocationCount);
-                    event.setTargetAchieved(targetParticipants > 0 && onLocationCount >= targetParticipants);
-                    return event;
-                })
                 .toList();
+        Map<Long, List<EventParticipant>> participantsByEventId = items.isEmpty() ? Map.of()
+                : eventParticipantRepository.findByEventIdIn(items.stream().map(Event::getId).toList()).stream()
+                        .collect(Collectors.groupingBy(participant -> participant.getEvent().getId()));
+        for (Event event : items) {
+            List<EventParticipant> eventParticipants = participantsByEventId.getOrDefault(event.getId(), List.of());
+            long registeredCount = eventParticipants.stream().filter(this::isRegisteredParticipant).count();
+            long onLocationCount = eventParticipants.stream()
+                    .filter(participant -> "on_location".equals(getHariHStatus(participant))
+                            || (participant.getAttendanceStatus() != null
+                            && "attended".equalsIgnoreCase(participant.getAttendanceStatus().name())))
+                    .count();
+            int targetParticipants = event.getTargetParticipants() != null ? event.getTargetParticipants() : 0;
+
+            event.setRegisteredCount((int) registeredCount);
+            event.setOnLocationCount((int) onLocationCount);
+            event.setTargetAchieved(targetParticipants > 0 && onLocationCount >= targetParticipants);
+        }
 
         long upcomingCount = visibleEvents.stream().filter(event -> getEventTimingStatus(event) == EventTimingStatus.UPCOMING).count();
         long ongoingCount = visibleEvents.stream().filter(event -> getEventTimingStatus(event) == EventTimingStatus.ONGOING).count();
@@ -1672,6 +1670,14 @@ public class EventController {
     private Map<String, Long> buildStatisticsForTab(List<EventParticipant> participants, String tab) {
         String normalizedTab = safe(tab).isBlank() ? "request" : tab.trim().toLowerCase(Locale.ROOT);
         LinkedHashMap<String, Long> stats = new LinkedHashMap<>();
+        stats.put("participantCount", (long) participants.size());
+        stats.put("registeredCount", participants.stream().filter(this::isRegisteredParticipant).count());
+        stats.put("declinedCount", participants.stream().filter(participant -> {
+            String confirmation = getEffectiveConfirmationStatus(participant);
+            return Boolean.TRUE.equals(participant.getEmsClientDeclineReviewRequired())
+                    || "decline".equals(confirmation) || "declined".equals(confirmation)
+                    || "decline".equals(getPreEventApprovalStatus(participant));
+        }).count());
 
         switch (normalizedTab) {
             case "pre_event" -> {

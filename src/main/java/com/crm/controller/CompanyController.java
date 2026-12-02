@@ -221,7 +221,10 @@ public class CompanyController {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN can delete companies");
         }
 
-        if (companyRepository.existsById(id)) {
+        if (companyRepository.findByIdForUpdate(id).isPresent()) {
+            if (databaseRepository.existsByInstitutionCompanyId(id)) {
+                return ResponseEntity.status(409).body("Lepaskan atau pindahkan afiliasi peserta sebelum menghapus master instansi");
+            }
             if (companyBranchRepository.existsByCompanyId(id)) {
                 return ResponseEntity.status(409).body("Remove the company's branches before deleting the company");
             }

@@ -484,7 +484,10 @@ public class DatabaseController {
             target.setEntryMethod("manual");
         } else {
             // Existing company, attribution, contact values, and email ownership stay authoritative.
-            if (isBlank(target.getInstitutionName()) && !isBlank(incoming.getInstitutionName())) target.setInstitutionName(incoming.getInstitutionName().trim());
+            if (target.getInstitutionCompanyId() == null && isBlank(target.getInstitutionName())
+                    && !isBlank(incoming.getInstitutionName())) {
+                target.setInstitutionName(incoming.getInstitutionName().trim());
+            }
             if (isBlank(target.getParticipantCategory()) && !isBlank(incoming.getParticipantCategory())) target.setParticipantCategory(incoming.getParticipantCategory().trim());
         }
         Database saved = databaseRepository.save(target);
@@ -552,7 +555,9 @@ public class DatabaseController {
             // Validate the complete assignment before touching this managed contact.
             existing.setCompany(company);
             if (kind == DatabaseDestination.PARTICIPANT) copyParticipantOrganization(databaseDetails, existing, false);
-            if (databaseDetails.getInstitutionName() != null) existing.setInstitutionName(databaseDetails.getInstitutionName().trim());
+            if (databaseDetails.getInstitutionName() != null && existing.getInstitutionCompanyId() == null) {
+                existing.setInstitutionName(databaseDetails.getInstitutionName().trim());
+            }
             if (databaseDetails.getParticipantCategory() != null) existing.setParticipantCategory(databaseDetails.getParticipantCategory().trim());
             if (clearBranch || branchId != null) existing.setBranch(branch);
             if (databaseDetails.getSalutation() != null) existing.setSalutation(databaseDetails.getSalutation());

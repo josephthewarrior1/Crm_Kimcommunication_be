@@ -672,7 +672,9 @@ public class EventController {
                 database.setCompany(null); database.setBranch(null);
                 if (!draft.firstName().isBlank()) database.setFirstName(draft.firstName());
                 if (!draft.lastName().isBlank()) database.setLastName(draft.lastName());
-                if (!draft.companyName().isBlank()) database.setInstitutionName(draft.companyName());
+                if (!draft.companyName().isBlank() && database.getInstitutionCompanyId() == null) {
+                    database.setInstitutionName(draft.companyName());
+                }
                 if (!draft.participantCategory().isBlank()) database.setParticipantCategory(draft.participantCategory());
                 if (!draft.salutation().isBlank()) database.setSalutation(draft.salutation());
                 if (!draft.position().isBlank()) database.setPositionLevel(PositionLevel.fromValue(draft.position()));
@@ -2262,6 +2264,9 @@ public class EventController {
             }
             if (candidateNames.size() > 1) draft.issues().add("Identitas peserta cocok dengan beberapa profil di file ini; rapikan duplikat sebelum import.");
         }
+        Set<Long> linkedParticipantIds = participantImport ? allDatabases.stream()
+                .filter(database -> database.getInstitutionCompanyId() != null)
+                .map(Database::getId).collect(java.util.stream.Collectors.toSet()) : Set.of();
         for (int first = 0; first < drafts.size(); first++) {
             for (int second = first + 1; second < drafts.size(); second++) {
                 ImportValidationRowDraft left = drafts.get(first), right = drafts.get(second);
@@ -2278,6 +2283,7 @@ public class EventController {
                     problem = "Nomor HP yang sama dipakai nama berbeda; tinjau identitas melalui Edit kontak sebelum import.";
                 } else if ((sharedPhone || sharedEmail || sameExisting)
                         && (leftName.isBlank() || rightName.isBlank() || leftName.equals(rightName))
+                        && !(sameExisting && linkedParticipantIds.contains(left.existingDatabaseId()))
                         && differentFilledEventImportOrganizations(left.companyName(), right.companyName())) {
                     problem = "Identitas kontak sama tetapi perusahaan/instansi berbeda; tinjau melalui Edit kontak sebelum import.";
                 } else if (!leftName.isBlank() && leftName.equals(rightName)
@@ -2339,21 +2345,26 @@ public class EventController {
             for (Database database : databases) {
                 if (!DatabaseDestination.isExact(database.getDatabaseDestination(), participantImport ? DatabaseDestination.PARTICIPANT : DatabaseDestination.COMPANY)
                         || !name.equals(normalizedEventImportName(database.getFirstName(), database.getLastName()))) continue;
-                String organization = participantImport ? database.getInstitutionName()
-                        : database.getCompany() == null ? "" : database.getCompany().getName();
+                boolean sameOrganization = participantImport ? matchesStoredInstitution(companyName, database)
+                        : comparableEventImportOrganizations(companyName, database.getCompany() == null ? "" : database.getCompany().getName());
                 Set<String> existingPhones = normalizedEventImportPhones(database.getMobilePhone());
                 existingPhones.addAll(normalizedEventImportPhones(database.getNormalizedPhone()));
-                if (comparableEventImportOrganizations(companyName, organization) && !existingPhones.isEmpty()
+                if (sameOrganization && !existingPhones.isEmpty()
                         && Collections.disjoint(normalizedPhones, existingPhones)) {
                     throw new IllegalArgumentException("Nama dan perusahaan/instansi sama tetapi nomor HP berbeda tanpa email yang sama; tinjau profil lama melalui Edit kontak sebelum import.");
                 }
             }
         }
         if (participantImport && owners.size() == 1
-                && differentFilledEventImportOrganizations(companyName, owners.get(0).getInstitutionName())) {
+                && !matchesStoredInstitution(companyName, owners.get(0))) {
             throw new IllegalArgumentException("Identitas kontak sama tetapi perusahaan/instansi berbeda; tinjau melalui Edit kontak sebelum import.");
         }
         return owners.isEmpty() ? null : owners.get(0);
+    }
+
+    private boolean matchesStoredInstitution(String enteredName, Database profile) {
+        return comparableEventImportOrganizations(enteredName, profile.getInstitutionName())
+                || profile.matchesInstitutionImportName(enteredName);
     }
 
     private boolean comparableEventImportOrganizations(String first, String second) {

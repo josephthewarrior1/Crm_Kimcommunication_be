@@ -162,7 +162,7 @@ public class ExcelImportController {
                     }
                     String institution = participantInstitution(row);
                     String category = namedCell(row, "Kategori Peserta");
-                    if (!institution.isEmpty()) targetDb.setInstitutionName(institution);
+                    if (!institution.isEmpty() && targetDb.getInstitutionCompanyId() == null) targetDb.setInstitutionName(institution);
                     if (!category.isEmpty()) targetDb.setParticipantCategory(category.toLowerCase(Locale.ROOT));
                     applyParticipantFields(targetDb, row, branchName);
                     targetDb = databaseRepository.save(targetDb);
@@ -445,6 +445,14 @@ public class ExcelImportController {
                     if (target != null) {
                         preview.setExistingDatabaseId(target.getId());
                         if (companyName.isEmpty()) matchedCompany = target.getCompany();
+                    }
+                    if (participantImport && target != null && target.getInstitutionCompanyId() != null) {
+                        String institutionText = participantInstitution(row);
+                        String institutionKey = normalizeKey(institutionText);
+                        if (!institutionKey.isEmpty() && !institutionKey.equals(normalizeKey(target.getInstitutionName()))
+                                && !target.matchesInstitutionImportName(institutionText)) {
+                            conflict(preview, "Peserta sudah terhubung ke master instansi lain. Ubah afiliasi melalui Edit kontak sebelum import.");
+                        }
                     }
                     if (participantImport && target != null && !cell(row, 12).isEmpty()) {
                         try { ContactPhone.merge(target.getMobilePhone(), cell(row, 12)); }

@@ -3,7 +3,10 @@ package com.crm.domain;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
 
 @Entity
@@ -46,6 +49,16 @@ public class Database {
 
     @Column(name = "institution_name", length = 255)
     private String institutionName;
+
+    @Column(name = "institution_company_id", insertable = false, updatable = false)
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private Long institutionCompanyId;
+
+    @Column(name = "institution_import_names", insertable = false, updatable = false, columnDefinition = "text[]")
+    @JdbcTypeCode(SqlTypes.ARRAY)
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private String[] institutionImportNames;
 
     @Column(name = "participant_category", length = 32)
     private String participantCategory;
@@ -133,6 +146,13 @@ public class Database {
 
     @Column(name = "updated_at", nullable = false)
     private LocalDateTime updatedAt;
+
+    public boolean matchesInstitutionImportName(String name) {
+        if (institutionCompanyId == null || institutionImportNames == null || name == null || name.isBlank()) return false;
+        String normalized = name.replaceAll("(?U)\\s+", " ").trim();
+        return Arrays.stream(institutionImportNames).anyMatch(previous ->
+                previous != null && previous.replaceAll("(?U)\\s+", " ").trim().equalsIgnoreCase(normalized));
+    }
 
     @PrePersist
     protected void onCreate() {

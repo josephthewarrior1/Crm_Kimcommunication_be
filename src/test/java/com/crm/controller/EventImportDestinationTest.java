@@ -156,6 +156,48 @@ class EventImportDestinationTest {
         assertNotEquals(old.getId(), attendance.get(1).getDatabase().getId());
     }
 
+    @Test void eventImportKeepsAnExistingInstitutionLinkAndPriorRegistration() throws Exception {
+        Database contact = oldContact("Alex", "Example", "alex@campus.ac.id", DatabaseDestination.PARTICIPANT);
+        contact.setInstitutionCompanyId(42L);
+        contact.setInstitutionName("Official Campus");
+        contact.setInstitutionImportNames(new String[]{"Unstandardized Campus", "Interim Campus"});
+        contact.setOrganizationBranchName("Existing Campus Branch");
+        var file = participantFile(new String[]{"Alex", "Example", "alex@campus.ac.id", "", "Unstandardized Campus", "mahasiswa"});
+
+        assertEquals(200, controller.importEventParticipants(1L, file, "request", "participant", "test").getStatusCode().value());
+        EventParticipant prior = attendance.get(0);
+        prior.setNotes("Existing event notes");
+        prior.setPreEventApprovalStatus("approved");
+        var previousExport = participantFile(new String[]{"Alex", "Example", "alex@campus.ac.id", "", "Interim Campus", "mahasiswa"});
+        assertEquals(200, controller.importEventParticipants(2L, previousExport, "request", "participant", "test").getStatusCode().value());
+        assertEquals(200, controller.importEventParticipants(1L, file, "request", "participant", "test").getStatusCode().value());
+
+        assertEquals(1, contacts.size());
+        assertEquals(2, attendance.size());
+        assertTrue(attendance.stream().allMatch(row -> row.getDatabase() == contact));
+        assertEquals(42L, contact.getInstitutionCompanyId());
+        assertEquals("Official Campus", contact.getInstitutionName());
+        assertEquals("Existing Campus Branch", contact.getOrganizationBranchName());
+        assertEquals("Existing event notes", prior.getNotes());
+        assertEquals("approved", prior.getPreEventApprovalStatus());
+
+        var twoSpellings = participantFile(
+                new String[]{"Alex", "Example", "alex@campus.ac.id", "", "Unstandardized Campus", "mahasiswa"},
+                new String[]{"Alex", "Example", "alex@campus.ac.id", "", "Official Campus", "mahasiswa"});
+        var duplicateImport = controller.importEventParticipants(1L, twoSpellings, "request", "participant", "test");
+        assertEquals(200, duplicateImport.getStatusCode().value(), () -> String.valueOf(duplicateImport.getBody()));
+        assertEquals(2, attendance.size());
+
+        var anotherCampus = participantFile(new String[]{"Alex", "Example", "alex@campus.ac.id", "", "Another Campus", "mahasiswa"});
+        assertEquals(400, controller.importEventParticipants(3L, anotherCampus, "request", "participant", "test").getStatusCode().value());
+        contact.setInstitutionCompanyId(84L);
+        contact.setInstitutionName("Another Campus");
+        contact.setInstitutionImportNames(new String[0]);
+        assertEquals(400, controller.importEventParticipants(3L, file, "request", "participant", "test").getStatusCode().value());
+        assertEquals(2, attendance.size());
+        verify(companies, never()).save(any());
+    }
+
     @Test void oppositeDestinationNamesAndAmbiguousContactOwnersDoNotBlockSelectedDestination() throws Exception {
         for (DatabaseDestination destination : List.of(DatabaseDestination.COMPANY, DatabaseDestination.PARTICIPANT)) {
             contacts.clear(); addresses.clear(); attendance.clear();

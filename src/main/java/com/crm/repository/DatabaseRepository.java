@@ -1,11 +1,18 @@
 package com.crm.repository;
 
 import com.crm.domain.Database;
+import jakarta.persistence.LockModeType;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 @Repository
 public interface DatabaseRepository extends JpaRepository<Database, Long> {
@@ -82,4 +89,36 @@ public interface DatabaseRepository extends JpaRepository<Database, Long> {
             where d.id in :ids
             """)
     List<Database> findSearchDetailsByIdIn(@Param("ids") List<Long> ids);
+
+    @Query("""
+            select new com.crm.repository.InstitutionParticipant(
+                d.id, d.firstName, d.lastName, d.institutionName, d.jobTitle, d.positionLevel)
+            from Database d
+            where d.institutionCompanyId = :companyId
+              and d.databaseDestination = com.crm.domain.DatabaseDestination.PARTICIPANT
+              and (d.isActive is null or d.isActive = true)
+              and not exists (
+                select 1 from FlaggedIdentity f
+                where f.database = d and f.status = com.crm.domain.FlagStatus.confirmed
+              )
+            order by d.id
+            """)
+    Page<InstitutionParticipant> findVisibleInstitutionParticipants(@Param("companyId") Long companyId, Pageable pageable);
+
+    boolean existsByInstitutionCompanyId(Long companyId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select d from Database d where d.id = :id")
+    Optional<Database> findByIdForInstitutionUpdate(@Param("id") Long id);
+
+    @Modifying
+    @Query(value = """
+            update databases set institution_company_id = :companyId, institution_name = :name, updated_at = :updatedAt,
+              institution_import_names = case when cast(:previousName as text) is null then institution_import_names
+                                              else array[cast(:previousName as text)] end
+            where id = :id
+            """, nativeQuery = true)
+    void updateInstitution(@Param("id") Long id, @Param("companyId") Long companyId,
+                           @Param("name") String name, @Param("previousName") String previousName,
+                           @Param("updatedAt") LocalDateTime updatedAt);
 }

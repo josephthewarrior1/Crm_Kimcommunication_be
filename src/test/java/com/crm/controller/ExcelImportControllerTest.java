@@ -479,6 +479,28 @@ class ExcelImportControllerTest {
     }
 
     @Test
+    void importRetainsAffiliationForThePreviouslyStoredInstitutionName() throws Exception {
+        Database existing = Database.builder().id(1L).firstName("Andi").lastName("Person").mobilePhone("081234567890")
+                .databaseDestination(DatabaseDestination.PARTICIPANT).institutionCompanyId(10L)
+                .institutionName("Official Campus").institutionImportNames(new String[]{"Previous Campus Name"})
+                .emails(new ArrayList<>()).build();
+        when(databases.findAll()).thenReturn(List.of(existing));
+        when(databases.findById(1L)).thenReturn(Optional.of(existing));
+        String[] update = row("Andi", "081234567890", "", "");
+        update[3] = "Previous Campus Name";
+        var result = controller.importDatabases(file(update), "participant", "test");
+        assertEquals(200, result.getStatusCode().value());
+        assertEquals(1, ((java.util.Map<?, ?>) result.getBody()).get("updatedCount"));
+        assertEquals(10L, existing.getInstitutionCompanyId());
+        assertEquals("Official Campus", existing.getInstitutionName());
+
+        update[3] = "Different Campus";
+        var preview = controller.previewImport(file(update), "participant");
+        assertEquals(1, ((ExcelImportController.ImportPreviewResponse) preview.getBody()).getConflictCount());
+        verify(databases).save(existing);
+    }
+
+    @Test
     void concurrentWriterUniqueConflictRollsBackOnlyThisRequestWithoutReturningSqlDetails() throws Exception {
         RecordingTransactionManager manager = new RecordingTransactionManager();
         ProxyFactory factory = new ProxyFactory(controller);

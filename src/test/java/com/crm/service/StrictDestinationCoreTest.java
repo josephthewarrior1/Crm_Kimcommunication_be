@@ -62,6 +62,18 @@ class StrictDestinationCoreTest {
         Map<?,?> merged=(Map<?,?>)preview.get("contact");assertEquals("Source Campus",merged.get("institution_name"));assertEquals("mahasiswa",merged.get("participant_category"));
         assertEquals("+6281200001111",merged.get("normalized_phone"));
         assertEquals("Source campus address",merged.get("organization_address"));
+
+        source.put("institution_company_id", 8L);
+        when(jdbc.queryForMap("SELECT id, name FROM companies WHERE id=? FOR SHARE NOWAIT", 8L))
+                .thenReturn(Map.of("id", 8L, "name", "Official Campus"));
+        Map<?,?> linked = (Map<?,?>) service.merge(request, actor, false).get("contact");
+        assertEquals(8L, linked.get("institution_company_id"));
+        assertEquals("Official Campus", linked.get("institution_name"));
+
+        target.put("institution_company_id", 9L);
+        var mismatch = assertThrows(ResponseStatusException.class, () -> service.merge(request, actor, false));
+        assertEquals(409, mismatch.getStatusCode().value());
+        assertTrue(mismatch.getReason().contains("different institution masters"));
         verify(jdbc,never()).update(anyString(),any(Object[].class));
     }
 

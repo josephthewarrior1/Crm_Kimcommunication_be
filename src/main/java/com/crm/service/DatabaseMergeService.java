@@ -57,7 +57,7 @@ public class DatabaseMergeService {
         jdbc.execute("SET LOCAL statement_timeout = '20s'");
         // ponytail: infrequent ADMIN maintenance briefly serializes writes, including legacy writers
         // without row locks. Replace with coordinated row locks if merge throughput becomes material.
-        jdbc.execute("LOCK TABLE databases, companies, database_emails, event_participants, "
+        jdbc.execute("LOCK TABLE companies, databases, database_emails, event_participants, "
                 + "event_participant_activities, flagged_identities, removal_requests IN SHARE ROW EXCLUSIVE MODE");
         if (apply) {
             List<Map<String, Object>> previous = jdbc.queryForList(
@@ -67,7 +67,7 @@ public class DatabaseMergeService {
         }
         guardReferences();
         long targetId = request.targetId(), sourceId = request.sourceId();
-        List<Map<String, Object>> contacts = rows("SELECT * FROM databases WHERE id IN (?,?) ORDER BY id", targetId, sourceId);
+        List<Map<String, Object>> contacts = rows("SELECT * FROM databases WHERE id IN (?,?) ORDER BY id FOR UPDATE NOWAIT", targetId, sourceId);
         require(contacts.size() == 2, HttpStatus.NOT_FOUND, "Source or target contact no longer exists");
         Map<String, Object> target = contacts.stream().filter(c -> number(c.get("id")) == targetId).findFirst().orElseThrow();
         Map<String, Object> source = contacts.stream().filter(c -> number(c.get("id")) == sourceId).findFirst().orElseThrow();
@@ -75,8 +75,22 @@ public class DatabaseMergeService {
         DatabaseDestination sourceDestination = DatabaseDestination.effective(source.get("database_destination") == null ? null : DatabaseDestination.fromValue(text(source.get("database_destination"))));
         require(DatabaseDestination.isExact(sourceDestination, destination), HttpStatus.CONFLICT,
                 "Contacts in different databases cannot be merged; keep Company and Participant profiles separate");
+        Object targetInstitutionId = target.get("institution_company_id");
+        Object sourceInstitutionId = source.get("institution_company_id");
+        require(targetInstitutionId == null || sourceInstitutionId == null || Objects.equals(targetInstitutionId, sourceInstitutionId),
+                HttpStatus.CONFLICT, "Contacts are linked to different institution masters");
+        Object institutionId = targetInstitutionId == null ? sourceInstitutionId : targetInstitutionId;
+        Set<String> institutionImportNames = new LinkedHashSet<>();
+        for (var profile : contacts) {
+            if (profile.get("institution_import_names") instanceof List<?> previous) {
+                for (Object name : previous) if (name instanceof String label) institutionImportNames.add(label);
+            }
+        }
+        // The affiliation editor can hold a master lock ahead of its profile write.
+        var institution = institutionId == null ? null : jdbc.queryForMap("SELECT id, name FROM companies WHERE id=? FOR SHARE NOWAIT", institutionId);
         Map<String, Object> before = new LinkedHashMap<>();
         before.put("contacts", contacts);
+        if (institution != null) before.put("institution", institution);
         List<Map<String, Object>> companies = rows("SELECT * FROM companies WHERE id IN (SELECT company_id FROM databases WHERE id IN (?,?)) ORDER BY id", targetId, sourceId);
         before.put("companies", companies);
         List<Map<String, Object>> emails = rows("SELECT * FROM database_emails WHERE database_id IN (?,?) ORDER BY id", targetId, sourceId);
@@ -109,10 +123,26 @@ public class DatabaseMergeService {
                 "Both contacts belong to the same event; reconcile their registrations before merging");
 
         Map<String, Object> merged = new LinkedHashMap<>(target);
+        merged.remove("institution_import_names");
+        if (institution != null) merged.put("institution_company_id", institutionId);
         List<Map<String, Object>> conflicts = new ArrayList<>();
         for (String field : FIELDS) {
             Object a = target.get(field), b = source.get(field);
             String choice = choices.get(field);
+            if (institution != null && field.equals("institution_name")) {
+                Object officialName = institution.get("name");
+                if (targetInstitutionId == null || sourceInstitutionId == null) {
+                    boolean linkedTarget = targetInstitutionId != null;
+                    Object unlinkedName = linkedTarget ? b : a;
+                    if (!blank(field, unlinkedName) && !equivalent(field, unlinkedName, officialName)
+                            && institutionImportNames.stream().noneMatch(previous -> equivalent(field, unlinkedName, previous))
+                            && !(linkedTarget ? "target" : "source").equals(choice)) {
+                        conflicts.add(Map.of("field", field, "target", text(a), "source", text(b)));
+                    }
+                }
+                merged.put(field, officialName);
+                continue;
+            }
             if (choice != null) {
                 Object selected = choice.equals("source") ? b : a;
                 require(!blank(field, selected) || (blank(field, a) && blank(field, b)), HttpStatus.BAD_REQUEST,
@@ -159,13 +189,20 @@ public class DatabaseMergeService {
         jdbc.update("DELETE FROM database_emails WHERE database_id IN (?,?)", targetId, sourceId);
         for (Map<String, Object> email : plannedEmails) insertEmail(email);
         for (String field : FIELDS) jdbc.update("UPDATE databases SET " + field + "=? WHERE id=?", merged.get(field), targetId);
+        if (institution != null) {
+            jdbc.update("UPDATE databases SET institution_company_id=?, "
+                    + "institution_import_names=ARRAY(SELECT jsonb_array_elements_text(CAST(? AS jsonb))) WHERE id=?",
+                    institutionId, encode(institutionImportNames), targetId);
+        }
         jdbc.update("UPDATE databases SET is_active=?, normalized_phone=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 active, merged.get("normalized_phone"), targetId);
         for (String table : List.of("event_participants", "flagged_identities", "removal_requests"))
             jdbc.update("UPDATE " + table + " SET database_id=? WHERE database_id=?", targetId, sourceId);
         require(jdbc.update("DELETE FROM databases WHERE id=?", sourceId) == 1, HttpStatus.CONFLICT, "Source deletion failed");
         result.put("status", "merged");
-        result.put("contact", rows("SELECT * FROM databases WHERE id=?", targetId).get(0));
+        Map<String, Object> saved = rows("SELECT * FROM databases WHERE id=?", targetId).get(0);
+        saved.remove("institution_import_names");
+        result.put("contact", saved);
         result.put("emails", rows("SELECT * FROM database_emails WHERE database_id=? ORDER BY id", targetId));
         jdbc.update("INSERT INTO database_merge_audits(actor_id,target_id,source_id,preview_token,before_snapshot,result) VALUES (?,?,?,?,CAST(? AS jsonb),CAST(? AS jsonb))",
                 actor.getId(), targetId, sourceId, token, encode(before), encode(result));

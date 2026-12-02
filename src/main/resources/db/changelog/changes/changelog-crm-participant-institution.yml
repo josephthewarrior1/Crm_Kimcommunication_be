@@ -1,0 +1,67 @@
+databaseChangeLog:
+  - changeSet:
+      id: add-participant-institution-affiliation
+      author: codex
+      dbms: postgresql
+      changes:
+        - sql:
+            splitStatements: false
+            sql: |
+              ALTER TABLE databases
+                ADD COLUMN institution_company_id BIGINT REFERENCES companies(id) ON DELETE RESTRICT,
+                ADD COLUMN institution_import_names TEXT[] NOT NULL DEFAULT '{}',
+                ADD CONSTRAINT chk_institution_affiliation_participant
+                  CHECK ((institution_company_id IS NULL OR database_destination = 'PARTICIPANT')
+                    AND (cardinality(institution_import_names) = 0 OR institution_company_id IS NOT NULL));
+              CREATE INDEX idx_databases_institution_company_id ON databases(institution_company_id)
+                WHERE institution_company_id IS NOT NULL;
+
+              CREATE FUNCTION crm_set_linked_institution_name() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+              BEGIN
+                IF NEW.institution_company_id IS NULL THEN
+                  NEW.institution_import_names := '{}';
+                  RETURN NEW;
+                END IF;
+                IF TG_OP = 'UPDATE' AND NEW.institution_company_id IS NOT DISTINCT FROM OLD.institution_company_id THEN
+                  IF NEW.institution_name IS DISTINCT FROM OLD.institution_name THEN
+                    SELECT name INTO NEW.institution_name
+                      FROM companies WHERE id = NEW.institution_company_id;
+                  END IF;
+                  RETURN NEW;
+                END IF;
+                SELECT name INTO NEW.institution_name
+                  FROM companies WHERE id = NEW.institution_company_id FOR SHARE;
+                IF TG_OP <> 'UPDATE' OR OLD.institution_company_id IS NOT NULL THEN
+                  NEW.institution_import_names := '{}';
+                END IF;
+                RETURN NEW;
+              END;
+              $$;
+              CREATE TRIGGER trg_crm_linked_institution_name
+                BEFORE INSERT OR UPDATE OF institution_company_id, institution_name ON databases
+                FOR EACH ROW EXECUTE FUNCTION crm_set_linked_institution_name();
+
+              CREATE FUNCTION crm_refresh_linked_institution_names() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+              BEGIN
+                UPDATE databases SET institution_name = NEW.name,
+                  institution_import_names = CASE WHEN NULLIF(btrim(institution_name), '') IS NOT NULL
+                    AND NOT (institution_name = ANY (institution_import_names))
+                    THEN array_append(institution_import_names, institution_name) ELSE institution_import_names END
+                  WHERE institution_company_id = NEW.id AND institution_name IS DISTINCT FROM NEW.name;
+                RETURN NEW;
+              END;
+              $$;
+              CREATE TRIGGER trg_crm_refresh_linked_institution_names
+                AFTER UPDATE OF name ON companies FOR EACH ROW
+                WHEN (OLD.name IS DISTINCT FROM NEW.name)
+                EXECUTE FUNCTION crm_refresh_linked_institution_names();
+      rollback:
+        - sql:
+            splitStatements: false
+            sql: |
+              DROP TRIGGER trg_crm_refresh_linked_institution_names ON companies;
+              DROP TRIGGER trg_crm_linked_institution_name ON databases;
+              DROP FUNCTION crm_refresh_linked_institution_names;
+              DROP FUNCTION crm_set_linked_institution_name;
+              ALTER TABLE databases DROP CONSTRAINT chk_institution_affiliation_participant,
+                DROP COLUMN institution_company_id, DROP COLUMN institution_import_names;

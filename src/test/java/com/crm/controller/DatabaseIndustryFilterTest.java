@@ -27,6 +27,7 @@ class DatabaseIndustryFilterTest {
         SecurityHelper security = mock(SecurityHelper.class);
         when(security.getAuthenticatedUser("test")).thenReturn(AppUser.builder().id(1L).build());
         when(flags.findAll()).thenReturn(List.of());
+        DatabaseSearchFixture.stubReadQueries(databases, flags);
         ReflectionTestUtils.setField(controller, "databaseRepository", databases);
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
         ReflectionTestUtils.setField(controller, "securityHelper", security);
@@ -99,7 +100,8 @@ class DatabaseIndustryFilterTest {
         Map<String, Object> industryOptions = options("Mining/Oil/Gas", null, "all");
         assertEquals(2, ((List<?>) industryOptions.get("companies")).size());
         assertEquals(List.of("Education", "Mining/Oil/Gas"), industryOptions.get("industries"));
-        verify(databases).findAllWithSearchDetails();
+        verify(databases).findVisibleSearchRows();
+        verify(databases, never()).findSearchDetailsByIdIn(anyList());
         verify(databases, never()).findAll();
         verify(flags).findAll();
         assertEquals(List.of("Mining/Oil/Gas"), options(null, 1L, "all").get("industries"));

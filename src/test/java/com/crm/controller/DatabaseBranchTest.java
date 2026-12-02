@@ -37,7 +37,9 @@ class DatabaseBranchTest {
         ReflectionTestUtils.setField(controller, "databaseRepository", databases);
         ReflectionTestUtils.setField(controller, "companyRepository", companies);
         ReflectionTestUtils.setField(controller, "companyBranchRepository", branches);
-        ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", mock(FlaggedIdentityRepository.class));
+        var flags = mock(FlaggedIdentityRepository.class);
+        DatabaseSearchFixture.stubReadQueries(databases, flags);
+        ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
         ReflectionTestUtils.setField(controller, "suspiciousIdentityService", mock(SuspiciousIdentityService.class));
     }
 

@@ -3,6 +3,7 @@ package com.crm.repository;
 import com.crm.domain.Database;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 import java.util.List;
 
@@ -45,4 +46,40 @@ public interface DatabaseRepository extends JpaRepository<Database, Long> {
             where d.isActive is null or d.isActive = true
             """)
     List<Database> findAllWithSearchDetails();
+
+    @Query("""
+            select new com.crm.repository.DatabaseSearchRow(
+                d.id, d.databaseDestination, d.salutation, d.firstName, d.lastName, d.jobTitle,
+                d.positionLevel, d.specialityDivision, d.mobilePhone, d.normalizedPhone, d.source,
+                d.institutionName, d.participantCategory, d.organizationGroupName, d.organizationBrandName,
+                d.organizationAddress, d.organizationOfficePhone, d.organizationIndustry, d.organizationSizeRevenue,
+                d.organizationSizeEmployee, d.organizationBranchName, d.organizationPostalCode, d.organizationWebsite,
+                company.id, company.name, company.brandName, company.industry, company.website, company.city,
+                company.address, company.officePhone, companyGroup.id, companyGroup.name,
+                branch.id, branch.companyId, branch.name, branch.city, branch.address, branch.officePhone,
+                email.email, email.emailType, email.isCorporate)
+            from Database d
+            left join d.company company
+            left join company.group companyGroup
+            left join d.branch branch
+            left join d.emails email
+            where (d.isActive is null or d.isActive = true)
+              and (d.databaseDestination is null or d.databaseDestination <> com.crm.domain.DatabaseDestination.BOTH)
+              and not exists (
+                select 1 from FlaggedIdentity f
+                where f.database = d and f.status = com.crm.domain.FlagStatus.confirmed
+              )
+            order by d.id
+            """)
+    List<DatabaseSearchRow> findVisibleSearchRows();
+
+    @Query("""
+            select d from Database d
+            left join fetch d.emails
+            left join fetch d.company company
+            left join fetch company.group
+            left join fetch d.branch
+            where d.id in :ids
+            """)
+    List<Database> findSearchDetailsByIdIn(@Param("ids") List<Long> ids);
 }

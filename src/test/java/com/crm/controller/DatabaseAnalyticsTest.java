@@ -26,6 +26,7 @@ class DatabaseAnalyticsTest {
         var security = mock(SecurityHelper.class);
         when(security.getAuthenticatedUser("test")).thenReturn(AppUser.builder().id(1L).build());
         when(flags.findAll()).thenReturn(List.of());
+        DatabaseSearchFixture.stubReadQueries(databases, flags);
         ReflectionTestUtils.setField(controller, "databaseRepository", databases);
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
         ReflectionTestUtils.setField(controller, "securityHelper", security);
@@ -63,6 +64,8 @@ class DatabaseAnalyticsTest {
         Map<?, ?> secondPage = list(null, null, null, null, null, null, null, "all", 2, 1);
         assertEquals(List.of(records.get(0)), firstPage.get("items"));
         assertEquals(List.of(records.get(1)), secondPage.get("items"));
+        verify(databases).findSearchDetailsByIdIn(List.of(1L));
+        verify(databases).findSearchDetailsByIdIn(List.of(2L));
         assertEquals(firstPage.get("analytics"), secondPage.get("analytics"));
         assertCounts(firstPage, 7, 6, 1);
         assertEquals(List.of(), otherIndustries(firstPage));

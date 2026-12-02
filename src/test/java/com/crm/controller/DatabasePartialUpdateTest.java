@@ -42,6 +42,7 @@ class DatabasePartialUpdateTest {
         when(databases.save(any())).thenAnswer(call -> call.getArgument(0));
         when(companies.findById(1L)).thenReturn(Optional.of(company));
         when(flags.findAll()).thenReturn(List.of());
+        DatabaseSearchFixture.stubReadQueries(databases, flags);
         ReflectionTestUtils.setField(controller, "databaseRepository", databases);
         ReflectionTestUtils.setField(controller, "companyRepository", companies);
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);

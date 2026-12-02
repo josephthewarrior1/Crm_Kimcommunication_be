@@ -47,6 +47,7 @@ class DatabaseEmailCategoryTest {
         ReflectionTestUtils.setField(controller, "databaseEmailRepository", emails);
         ReflectionTestUtils.setField(controller, "companyRepository", mock(CompanyRepository.class));
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
+        DatabaseSearchFixture.stubReadQueries(databases, flags);
         ReflectionTestUtils.setField(controller, "securityHelper", security);
         ReflectionTestUtils.setField(controller, "suspiciousIdentityService", mock(SuspiciousIdentityService.class));
     }

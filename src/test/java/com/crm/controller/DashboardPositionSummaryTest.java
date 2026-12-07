@@ -1,11 +1,11 @@
 package com.crm.controller;
 
 import com.crm.domain.*;
-import com.crm.domain.Database;
 import com.crm.repository.*;
 import com.crm.service.SecurityHelper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
@@ -16,46 +16,29 @@ import static org.mockito.Mockito.*;
 
 class DashboardPositionSummaryTest {
     private final DashboardController controller = new DashboardController();
-    private final DatabaseRepository databases = mock(DatabaseRepository.class);
-    private final FlaggedIdentityRepository flags = mock(FlaggedIdentityRepository.class);
+    private final DashboardQueryRepository queries = mock(DashboardQueryRepository.class);
     private final CompanyRepository companies = mock(CompanyRepository.class);
     private final GroupRepository groups = mock(GroupRepository.class);
-    private final EventRepository events = mock(EventRepository.class);
-    private final EventParticipantRepository participants = mock(EventParticipantRepository.class);
 
     @BeforeEach void setup() {
         var security = mock(SecurityHelper.class);
         when(security.getAuthenticatedUser("test")).thenReturn(AppUser.builder().id(1L).build());
         ReflectionTestUtils.setField(controller, "securityHelper", security);
-        ReflectionTestUtils.setField(controller, "databaseRepository", databases);
-        ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
+        ReflectionTestUtils.setField(controller, "dashboardQueries", queries);
         ReflectionTestUtils.setField(controller, "companyRepository", companies);
         ReflectionTestUtils.setField(controller, "groupRepository", groups);
-        ReflectionTestUtils.setField(controller, "eventRepository", events);
-        ReflectionTestUtils.setField(controller, "eventParticipantRepository", participants);
     }
 
-    @Test void exactPositionEnumsClassifyRegardlessOfTitlesIndustryOrDatabaseType() {
-        record Example(PositionLevel position, String title, String division, String category) {}
+    @Test void positionBucketsClassifyExactEnums() {
+        record Example(PositionLevel position, String category) {}
         var examples = List.of(
-                new Example(PositionLevel.C_LEVEL_GM_DIRECTOR, "IT Director", null, "cLevel"),
-                new Example(PositionLevel.C_LEVEL_GM_DIRECTOR, null, null, "cLevel"),
-                new Example(PositionLevel.MANAGERIAL_HEAD, "ICT Manager", null, "managerial"),
-                new Example(PositionLevel.MANAGERIAL_HEAD, null, null, "managerial"),
-                new Example(PositionLevel.STAFF, "IT Support", null, "staff"),
-                new Example(PositionLevel.STAFF, "non-IT staff", "non ICT", "staff"),
-                new Example(PositionLevel.STAFF, "Administrator", "Operations", "staff"),
-                new Example(PositionLevel.STAFF, "Director", null, "staff"),
-                new Example(PositionLevel.STAFF, " ", "", "staff"),
-                new Example(PositionLevel.STAFF, null, null, "staff"),
-                new Example(PositionLevel.UNKNOWN, "IT Support", "Information Technology", "other"),
-                new Example(PositionLevel.UNKNOWN, "Director", null, "other"),
-                new Example(null, "IT Support", null, "other"));
+                new Example(PositionLevel.C_LEVEL_GM_DIRECTOR, "cLevel"),
+                new Example(PositionLevel.MANAGERIAL_HEAD, "managerial"),
+                new Example(PositionLevel.STAFF, "staff"),
+                new Example(PositionLevel.UNKNOWN, "other"),
+                new Example(null, "other"));
         for (Example example : examples) {
-            Database contact = contact(1, example.position(), example.title(), example.division(), true);
-            contact.setCompany(Company.builder().id(1L).industry("Information Technology").build());
-            contact.setDatabaseType(DatabaseType.partner_it);
-            when(databases.findAll()).thenReturn(List.of(contact));
+            when(queries.countActiveContactsByPosition()).thenReturn(List.of(count(example.position(), 1)));
             Map<?, ?> response = response();
             Map<?, ?> summary = (Map<?, ?>) response.get("positionSummary");
             assertEquals(1L, number(summary, example.category()), example.toString());
@@ -69,18 +52,16 @@ class DashboardPositionSummaryTest {
                         otherPositions(response).get(0).get("position"));
             }
         }
-        verify(databases, times(examples.size())).findAll();
-        verifyNoMoreInteractions(databases);
+        verify(queries, times(examples.size())).countActiveContactsByPosition();
     }
 
     @Test void otherPositionsKeepUnknownAndNullSeparateAndRankByCountThenNullLast() {
         for (int[] counts : new int[][]{{3, 2}, {2, 2}, {2, 3}}) {
-            var records = new java.util.ArrayList<Database>();
-            for (int i = 0; i < counts[1]; i++) records.add(contact(records.size() + 1, null, "IT", null, true));
-            for (int i = 0; i < counts[0]; i++) records.add(contact(records.size() + 1, PositionLevel.UNKNOWN, "Director", null, true));
-            when(databases.findAll()).thenReturn(records);
+            long total = counts[0] + counts[1];
+            when(queries.countActiveContactsByPosition())
+                    .thenReturn(List.of(count(null, counts[1]), count(PositionLevel.UNKNOWN, counts[0])));
             Map<?, ?> response = response();
-            assertSummary(response, records.size(), 0, 0, 0, records.size());
+            assertSummary(response, total, 0, 0, 0, total);
             List<Map<?, ?>> details = otherPositions(response);
             assertEquals(2, details.size());
             boolean nullFirst = counts[1] > counts[0];
@@ -89,37 +70,34 @@ class DashboardPositionSummaryTest {
             assertEquals(Math.max(counts[0], counts[1]), number(details.get(0), "count"));
             assertEquals(Math.min(counts[0], counts[1]), number(details.get(1), "count"));
         }
-        verify(databases, times(3)).findAll();
-        verifyNoMoreInteractions(databases);
+        verify(queries, times(3)).countActiveContactsByPosition();
     }
 
-    @Test void activeAndNullActiveRowsIncludeConfirmedFlagsAndShareTheExistingDatabaseRead() {
-        Database flagged = contact(3, PositionLevel.STAFF, "IT Support", null, true);
-        when(databases.findAll()).thenReturn(List.of(
-                contact(1, PositionLevel.C_LEVEL_GM_DIRECTOR, null, null, true),
-                contact(2, PositionLevel.MANAGERIAL_HEAD, null, null, null),
-                flagged,
-                contact(4, PositionLevel.STAFF, "ICT", null, false),
-                contact(5, PositionLevel.C_LEVEL_GM_DIRECTOR, null, null, false),
-                contact(6, PositionLevel.STAFF, "Facility", null, true)));
-        when(flags.findAll()).thenReturn(List.of(FlaggedIdentity.builder().id(77L)
-                .database(flagged).status(FlagStatus.confirmed).build()));
+    @Test void confirmedFlagsAppearWithoutChangingActivePositionTotals() {
+        when(queries.countActiveContactsByPosition()).thenReturn(List.of(
+                count(PositionLevel.C_LEVEL_GM_DIRECTOR, 1),
+                count(PositionLevel.MANAGERIAL_HEAD, 1),
+                count(PositionLevel.STAFF, 2)));
+        var flag = mock(DashboardQueryRepository.FlagAlert.class);
+        when(flag.getId()).thenReturn(77L);
+        when(flag.getStatus()).thenReturn(FlagStatus.confirmed);
+        when(queries.findRecentFlags(List.of(FlagStatus.suspected, FlagStatus.confirmed), PageRequest.of(0, 20)))
+                .thenReturn(List.of(flag));
 
         Map<?, ?> response = response();
 
         assertSummary(response, 4, 1, 1, 2, 0);
         assertEquals(1, ((List<?>) response.get("flaggedAlerts")).size());
-        verify(databases).findAll();
-        verifyNoMoreInteractions(databases);
+        verify(queries).countActiveContactsByPosition();
     }
 
     @Test void unauthenticatedRequestsDoNotReadAndEmptyDashboardHasZeroPositionCounts() {
         assertEquals(401, controller.getDashboardSummary(null).getStatusCode().value());
-        verifyNoInteractions(databases, flags, companies, groups, events, participants);
-        when(databases.findAll()).thenReturn(List.of());
+        verifyNoInteractions(queries, companies, groups);
+        when(queries.countActiveContactsByPosition()).thenReturn(List.of());
         assertSummary(response(), 0, 0, 0, 0, 0);
-        verify(databases).findAll();
-        verifyNoMoreInteractions(databases);
+        verify(queries).countActiveContactsByPosition();
+        verify(queries, never()).countEventAttendance(any(), any());
     }
 
     private Map<?, ?> response() {
@@ -155,8 +133,10 @@ class DashboardPositionSummaryTest {
         return ((Number) values.get(key)).longValue();
     }
 
-    private static Database contact(long id, PositionLevel position, String title, String division, Boolean active) {
-        return Database.builder().id(id).firstName("Contact " + id).positionLevel(position)
-                .jobTitle(title).specialityDivision(division).isActive(active).build();
+    private static DashboardQueryRepository.PositionCount count(PositionLevel position, long total) {
+        return new DashboardQueryRepository.PositionCount() {
+            public PositionLevel getPositionLevel() { return position; }
+            public long getTotal() { return total; }
+        };
     }
 }

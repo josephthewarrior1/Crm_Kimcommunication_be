@@ -2,38 +2,34 @@ package com.crm.controller;
 
 import com.crm.domain.AppUser;
 import com.crm.domain.AttendanceStatus;
-import com.crm.domain.Company;
-import com.crm.domain.Database;
 import com.crm.domain.PositionLevel;
-import com.crm.domain.Event;
-import com.crm.domain.EventParticipant;
 import com.crm.domain.FlagStatus;
 import com.crm.domain.Role;
 import com.crm.repository.CompanyRepository;
-import com.crm.repository.DatabaseRepository;
-import com.crm.repository.EventParticipantRepository;
-import com.crm.repository.EventRepository;
-import com.crm.repository.FlaggedIdentityRepository;
+import com.crm.repository.DashboardQueryRepository;
 import com.crm.repository.GroupRepository;
 import com.crm.service.SecurityHelper;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/api/dashboard")
 public class DashboardController {
+    private static final PageRequest RECENT_EVENTS = PageRequest.of(0, 5);
+    private static final PageRequest RECENT_FLAGS = PageRequest.of(0, 20);
 
     @Autowired
     private GroupRepository groupRepository;
@@ -42,16 +38,7 @@ public class DashboardController {
     private CompanyRepository companyRepository;
 
     @Autowired
-    private DatabaseRepository databaseRepository;
-
-    @Autowired
-    private EventRepository eventRepository;
-
-    @Autowired
-    private EventParticipantRepository eventParticipantRepository;
-
-    @Autowired
-    private FlaggedIdentityRepository flaggedIdentityRepository;
+    private DashboardQueryRepository dashboardQueries;
 
     @Autowired
     private SecurityHelper securityHelper;
@@ -90,45 +77,40 @@ public class DashboardController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Event> visibleEvents = getVisibleEvents(currentUser);
-        Set<Long> visibleEventIds = visibleEvents.stream().map(Event::getId).collect(Collectors.toSet());
-        List<EventParticipant> visibleParticipants = eventParticipantRepository.findAll().stream()
-                .filter(participant -> participant.getEvent() != null && visibleEventIds.contains(participant.getEvent().getId()))
-                .toList();
-        Map<Long, List<EventParticipant>> participantsByEventId = visibleParticipants.stream()
-                .collect(Collectors.groupingBy(participant -> participant.getEvent().getId()));
+        boolean admin = securityHelper.hasRole(currentUser, Role.ADMIN);
+        Set<Long> allowedEventIds = currentUser.getAllowedEventIds() != null ? currentUser.getAllowedEventIds() : Set.of();
+        long visibleEventCount = admin ? dashboardQueries.count()
+                : allowedEventIds.isEmpty() ? 0 : dashboardQueries.countByIdIn(allowedEventIds);
+        List<DashboardQueryRepository.RecentEvent> recentEvents = admin ? dashboardQueries.findRecentEvents(RECENT_EVENTS)
+                : allowedEventIds.isEmpty() ? List.of() : dashboardQueries.findRecentEventsForIds(allowedEventIds, RECENT_EVENTS);
+        List<Long> recentEventIds = recentEvents.stream().map(DashboardQueryRepository.RecentEvent::getId).toList();
+        Map<Long, DashboardQueryRepository.EventAttendance> attendanceByEventId = recentEventIds.isEmpty() ? Map.of()
+                : dashboardQueries.countEventAttendance(recentEventIds, AttendanceStatus.attended).stream()
+                        .collect(Collectors.toMap(DashboardQueryRepository.EventAttendance::getEventId, Function.identity()));
 
-        List<Map<String, Object>> industryDistribution = companyRepository.findAll().stream()
-                .collect(Collectors.groupingBy(company -> cleanIndustry(company), Collectors.counting()))
+        List<Map<String, Object>> industryDistribution = dashboardQueries.countCompaniesByIndustry().stream()
+                .collect(Collectors.groupingBy(row -> cleanIndustry(row.getIndustry()),
+                        Collectors.summingLong(DashboardQueryRepository.IndustryCount::getTotal)))
                 .entrySet()
                 .stream()
                 .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
                 .map(entry -> Map.<String, Object>of("name", entry.getKey(), "value", entry.getValue()))
                 .toList();
 
-        List<Map<String, Object>> eventAttendancePerformance = visibleEvents.stream()
-                .sorted(Comparator
-                        .comparing((Event event) -> event.getDateStart() != null ? event.getDateStart() : LocalDate.MIN)
-                        .reversed()
-                        .thenComparing(Event::getId, Comparator.reverseOrder()))
-                .limit(5)
+        List<Map<String, Object>> eventAttendancePerformance = recentEvents.stream()
                 .map(event -> {
-                    List<EventParticipant> participants = participantsByEventId.getOrDefault(event.getId(), List.of());
-                    long attended = participants.stream()
-                            .filter(participant -> participant.getAttendanceStatus() == AttendanceStatus.attended)
-                            .count();
+                    var attendance = attendanceByEventId.get(event.getId());
+                    String name = safe(event.getName());
                     return Map.<String, Object>of(
-                            "name", event.getName() != null && event.getName().length() > 20 ? event.getName().substring(0, 20) + "..." : safe(event.getName()),
-                            "Invited", participants.size(),
-                            "Attended", attended
+                            "name", name.length() > 20 ? name.substring(0, 20) + "..." : name,
+                            "Invited", attendance != null ? attendance.getInvited() : 0L,
+                            "Attended", attendance != null ? attendance.getAttended() : 0L
                     );
                 })
                 .toList();
 
-        List<Map<String, Object>> flaggedAlerts = flaggedIdentityRepository.findAll().stream()
-                .filter(flag -> flag.getStatus() == FlagStatus.suspected || flag.getStatus() == FlagStatus.confirmed)
-                .sorted(Comparator.comparing(flag -> flag.getCreatedAt() != null ? flag.getCreatedAt() : java.time.LocalDateTime.MIN, Comparator.reverseOrder()))
-                .limit(20)
+        List<Map<String, Object>> flaggedAlerts = dashboardQueries
+                .findRecentFlags(List.of(FlagStatus.suspected, FlagStatus.confirmed), RECENT_FLAGS).stream()
                 .map(flag -> Map.<String, Object>of(
                         "id", flag.getId(),
                         "nameUsed", safe(flag.getNameUsed()),
@@ -142,16 +124,16 @@ public class DashboardController {
 
         Map<String, Long> otherPositionCounts = new LinkedHashMap<>();
         long activeDatabases = 0, cLevel = 0, managerial = 0, staff = 0, other = 0;
-        for (Database database : databaseRepository.findAll()) {
-            if (Boolean.FALSE.equals(database.getIsActive())) continue;
-            activeDatabases++;
-            if (database.getPositionLevel() == PositionLevel.C_LEVEL_GM_DIRECTOR) cLevel++;
-            else if (database.getPositionLevel() == PositionLevel.MANAGERIAL_HEAD) managerial++;
-            else if (database.getPositionLevel() == PositionLevel.STAFF) staff++;
+        for (var row : dashboardQueries.countActiveContactsByPosition()) {
+            long count = row.getTotal();
+            PositionLevel position = row.getPositionLevel();
+            activeDatabases += count;
+            if (position == PositionLevel.C_LEVEL_GM_DIRECTOR) cLevel += count;
+            else if (position == PositionLevel.MANAGERIAL_HEAD) managerial += count;
+            else if (position == PositionLevel.STAFF) staff += count;
             else {
-                other++;
-                String position = database.getPositionLevel() != null ? database.getPositionLevel().getValue() : null;
-                otherPositionCounts.merge(position, 1L, Long::sum);
+                other += count;
+                otherPositionCounts.merge(position != null ? position.getValue() : null, count, Long::sum);
             }
         }
         List<Map<String, Object>> otherPositions = otherPositionCounts.entrySet().stream()
@@ -170,7 +152,7 @@ public class DashboardController {
                         "totalGroups", groupRepository.count(),
                         "totalCompanies", companyRepository.count(),
                         "totalDatabase", activeDatabases,
-                        "totalEvents", visibleEvents.size(),
+                        "totalEvents", visibleEventCount,
                         "suspectedTikus", flaggedAlerts.size()
                 ),
                 "positionSummary", Map.of("total", activeDatabases, "cLevel", cLevel,
@@ -181,19 +163,7 @@ public class DashboardController {
         ));
     }
 
-    private List<Event> getVisibleEvents(AppUser currentUser) {
-        List<Event> events = eventRepository.findAll();
-        if (securityHelper.hasRole(currentUser, Role.ADMIN)) {
-            return events;
-        }
-        Set<Long> allowedEventIds = currentUser.getAllowedEventIds() != null ? currentUser.getAllowedEventIds() : Set.of();
-        return events.stream()
-                .filter(event -> allowedEventIds.contains(event.getId()))
-                .toList();
-    }
-
-    private String cleanIndustry(Company company) {
-        String industry = company.getIndustry();
+    private String cleanIndustry(String industry) {
         return industry == null || industry.isBlank() ? "Unspecified" : industry.trim();
     }
 

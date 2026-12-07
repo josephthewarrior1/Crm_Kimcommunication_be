@@ -4,6 +4,7 @@ import com.crm.domain.*;
 import com.crm.repository.*;
 import com.crm.service.SecurityHelper;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.util.*;
 import java.util.stream.IntStream;
@@ -58,21 +59,63 @@ class DashboardControllerTest {
         AppUser admin=AppUser.builder().id(1L).build();
         when(security.getAuthenticatedUser("test")).thenReturn(admin);
         when(security.hasRole(admin,Role.ADMIN)).thenReturn(true);
-        List<Company> records=new ArrayList<>(IntStream.rangeClosed(1,9).mapToObj(i->Company.builder().industry("Industry "+i).build()).toList());
-        records.add(Company.builder().industry("Industry 1").build());
-        records.add(Company.builder().industry(" ").build());
-        when(companies.findAll()).thenReturn(records);
+        var queries = mock(DashboardQueryRepository.class);
+        List<DashboardQueryRepository.IndustryCount> rows = new ArrayList<>(
+                IntStream.rangeClosed(1,9).mapToObj(i->industryCount("Industry "+i, 1L)).toList());
+        rows.add(industryCount(" Industry 1 ", 1L));
+        rows.add(industryCount(" ", 1L));
+        when(queries.countCompaniesByIndustry()).thenReturn(rows);
         ReflectionTestUtils.setField(controller,"companyRepository",companies);
         ReflectionTestUtils.setField(controller,"securityHelper",security);
         ReflectionTestUtils.setField(controller,"groupRepository",mock(GroupRepository.class));
-        ReflectionTestUtils.setField(controller,"databaseRepository",mock(DatabaseRepository.class));
-        ReflectionTestUtils.setField(controller,"eventRepository",mock(EventRepository.class));
-        ReflectionTestUtils.setField(controller,"eventParticipantRepository",mock(EventParticipantRepository.class));
-        ReflectionTestUtils.setField(controller,"flaggedIdentityRepository",mock(FlaggedIdentityRepository.class));
+        ReflectionTestUtils.setField(controller,"dashboardQueries",queries);
         Map<?,?> response=(Map<?,?>)controller.getDashboardSummary("test").getBody();
         List<?> industries=(List<?>)response.get("industryDistribution");
         assertEquals(10,industries.size());
         assertEquals(Map.of("name","Industry 1","value",2L),industries.get(0));
         assertEquals(11L,industries.stream().mapToLong(item->(Long)((Map<?,?>)item).get("value")).sum());
+        verify(companies,never()).findAll();
+    }
+
+    @Test void nonAdminCountsOnlyAllowedEventsAndReadsAttendanceForRecentMatches() {
+        var controller = new DashboardController();
+        var queries = mock(DashboardQueryRepository.class);
+        var security = mock(SecurityHelper.class);
+        var allowedIds = Set.of(4L, 8L, 17L);
+        when(security.getAuthenticatedUser("test")).thenReturn(AppUser.builder().id(3L).allowedEventIds(allowedIds).build());
+        ReflectionTestUtils.setField(controller,"dashboardQueries",queries);
+        ReflectionTestUtils.setField(controller,"companyRepository",mock(CompanyRepository.class));
+        ReflectionTestUtils.setField(controller,"groupRepository",mock(GroupRepository.class));
+        ReflectionTestUtils.setField(controller,"securityHelper",security);
+
+        var event = mock(DashboardQueryRepository.RecentEvent.class);
+        when(event.getId()).thenReturn(8L);
+        when(event.getName()).thenReturn("This event name is longer than twenty characters");
+        var eventWithoutParticipants = mock(DashboardQueryRepository.RecentEvent.class);
+        when(eventWithoutParticipants.getId()).thenReturn(4L);
+        when(eventWithoutParticipants.getName()).thenReturn("No participants");
+        var attendance = mock(DashboardQueryRepository.EventAttendance.class);
+        when(attendance.getEventId()).thenReturn(8L);
+        when(attendance.getInvited()).thenReturn(9L);
+        when(attendance.getAttended()).thenReturn(3L);
+        when(queries.countByIdIn(allowedIds)).thenReturn(2L);
+        when(queries.findRecentEventsForIds(allowedIds, PageRequest.of(0, 5))).thenReturn(List.of(event, eventWithoutParticipants));
+        when(queries.countEventAttendance(List.of(8L, 4L), AttendanceStatus.attended)).thenReturn(List.of(attendance));
+
+        Map<?, ?> response = (Map<?, ?>) controller.getDashboardSummary("test").getBody();
+        assertEquals(2L, ((Map<?, ?>) response.get("metrics")).get("totalEvents"));
+        var items = (List<?>) response.get("eventAttendancePerformance");
+        assertEquals(List.of(
+                Map.of("name", "This event name is l...", "Invited", 9L, "Attended", 3L),
+                Map.of("name", "No participants", "Invited", 0L, "Attended", 0L)), items);
+        verify(queries, never()).count();
+        verify(queries, never()).findRecentEvents(any());
+    }
+
+    private DashboardQueryRepository.IndustryCount industryCount(String name, long total) {
+        return new DashboardQueryRepository.IndustryCount() {
+            public String getIndustry() { return name; }
+            public long getTotal() { return total; }
+        };
     }
 }

@@ -96,7 +96,21 @@ class TagtogHumanNativeAuthorizationTest {
 
     @Test void mutatingLegacyFlagReadsRetainTheirExistingStrictGate() {
         assertEquals(403, assertThrows(TagtogException.class, () -> service.authorize(TOKEN, "GET", "/api/flagged-identities")).status);
-        assertEquals(403, assertThrows(TagtogException.class, () -> service.authorize(TOKEN, "HEAD", "/api/flagged-identities/list")).status);
+        assertEquals(403, assertThrows(TagtogException.class, () -> service.authorize(TOKEN, "HEAD", "/api/flagged-identities/")).status);
+    }
+
+    @Test void nativeAdminCanReadFlagsWithAppEntitlementAndNoCentralCrud() {
+        user.setRoles(Set.of(Role.ADMIN));
+        grant.remove("permissions");
+        for (String method : java.util.List.of("GET", "HEAD")) {
+            for (String route : java.util.List.of("/list", "/filter-options", "/snapshot")) {
+                assertEquals(user, service.authorize(TOKEN, method, "/api/flagged-identities" + route));
+            }
+        }
+
+        grant.put("hasSystemAccess", false);
+        assertEquals(403, assertThrows(TagtogException.class,
+                () -> service.authorize(TOKEN, "GET", "/api/flagged-identities/list")).status);
     }
 
     @Test void serviceIdentityNeverAcquiresGeneralNativeCrmAccess() throws Exception {

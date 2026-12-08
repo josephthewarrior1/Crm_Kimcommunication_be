@@ -110,10 +110,10 @@ public class TagtogService {
         if (!check.path("active").asBoolean(false) || !subject.equals(check.path("user").path("id").asText())) throw loginRequired();
         if (!check.path("hasSystemAccess").asBoolean(false)) throw denied();
         // TAGTOG owns live application entitlement, including the company
-        // package. Native CRM roles own human actions. Legacy flag-list reads
-        // can mutate contacts and retain their prior stricter gate for now.
+        // package. Native CRM roles own human actions. The legacy flag root read
+        // can mutate contacts and retains its stricter gate.
         boolean mutatingFlagRead = Set.of("GET", "HEAD").contains(method)
-                && (path.equals("/api/flagged-identities") || path.equals("/api/flagged-identities/list"));
+                && (path.equals("/api/flagged-identities") || path.equals("/api/flagged-identities/"));
         if ("HUMAN".equals(check.path("actorType").asText()) && !mutatingFlagRead
                 && Set.of("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE").contains(method)) return;
         boolean view = false, create = false, edit = false, delete = false;
@@ -125,7 +125,7 @@ public class TagtogService {
         boolean allowed = switch (method) {
             case "GET", "HEAD" -> {
                 // Legacy flag reads can link identities and deactivate contacts.
-                if (path.equals("/api/flagged-identities") || path.equals("/api/flagged-identities/list")) yield edit && delete;
+                if (mutatingFlagRead) yield edit && delete;
                 yield view;
             }
             case "DELETE" -> {

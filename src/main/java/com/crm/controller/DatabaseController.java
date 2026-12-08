@@ -15,6 +15,7 @@ import com.crm.repository.CompanyRepository;
 import com.crm.repository.CompanyBranchRepository;
 import com.crm.repository.DatabaseEmailRepository;
 import com.crm.repository.DatabaseRepository;
+import com.crm.repository.DatabaseSearchRow;
 import com.crm.repository.EventParticipantRepository;
 import com.crm.repository.RemovalRequestRepository;
 import com.crm.repository.FlaggedIdentityRepository;
@@ -25,6 +26,8 @@ import com.crm.util.ContactEmailCategory;
 import com.crm.util.ContactPhone;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -78,6 +81,7 @@ public class DatabaseController {
     }
 
     @GetMapping("/list")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ResponseEntity<?> getDatabasesList(
             @RequestParam(required = false) String search,
             @RequestParam(required = false) Long groupId,
@@ -98,7 +102,7 @@ public class DatabaseController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Database> visibleDatabases = getVisibleDatabases();
+        List<Database> visibleDatabases = DatabaseSearchRow.searchContacts(databaseRepository.findVisibleSearchRows());
 
         long participantCount = visibleDatabases.stream().filter(database ->
                 DatabaseDestination.effective(database.getDatabaseDestination()).includesParticipant()).count();
@@ -118,23 +122,25 @@ public class DatabaseController {
         int safeSize = size == null ? 10 : Math.max(1, Math.min(size, 200));
         int safePage = page == null ? 1 : Math.max(1, page);
         int total = filteredDatabases.size();
-        int fromIndex = Math.min((safePage - 1) * safeSize, total);
+        int fromIndex = (int) Math.min((safePage - 1L) * safeSize, total);
         int toIndex = Math.min(fromIndex + safeSize, total);
+        List<Long> pageIds = filteredDatabases.subList(fromIndex, toIndex).stream().map(Database::getId).toList();
+        List<Database> pageItems = List.of();
+        if (!pageIds.isEmpty()) {
+            Map<Long, Database> details = databaseRepository.findSearchDetailsByIdIn(pageIds).stream()
+                    .collect(Collectors.toMap(Database::getId, contact -> contact));
+            pageItems = pageIds.stream().map(details::get).filter(java.util.Objects::nonNull).toList();
+        }
 
-        return ResponseEntity.ok(new LinkedHashMap<String, Object>() {{
-            put("page", safePage);
-            put("size", safeSize);
-            put("total", total);
-            put("totalPages", (int) Math.ceil(total / (double) safeSize));
-            put("items", filteredDatabases.subList(fromIndex, toIndex));
-            put("analytics", databaseAnalytics(filteredDatabases, destination));
-            put("destinations", Map.of("company", companyCount, "participant", participantCount));
-            put("summary", new LinkedHashMap<String, Long>() {{
-                put("all", totalVisible);
-                put("clean", cleanCount);
-                put("dirty", dirtyCount);
-            }});
-        }});
+        return ResponseEntity.ok(Map.of(
+                "page", safePage,
+                "size", safeSize,
+                "total", total,
+                "totalPages", (int) Math.ceil(total / (double) safeSize),
+                "items", pageItems,
+                "analytics", databaseAnalytics(filteredDatabases, destination),
+                "destinations", Map.of("company", companyCount, "participant", participantCount),
+                "summary", Map.of("all", totalVisible, "clean", cleanCount, "dirty", dirtyCount)));
     }
 
     @GetMapping("/export")
@@ -184,7 +190,9 @@ public class DatabaseController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Database> matches = searchVisibleDatabases(search, tab, destination).toList();
+        var visible = DatabaseSearchRow.searchContacts(databaseRepository.findVisibleSearchRows()).stream()
+                .filter(database -> matchesDestination(database, destination));
+        List<Database> matches = searchDatabases(visible, search, tab, destination).toList();
         var groupScopedDatabases = filterDatabases(matches.stream(), null, companyId, branchId, positionLevel, industry, city);
         var companyScopedDatabases = filterDatabases(matches.stream(), groupId, null, branchId, positionLevel, industry, city);
         var branchScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, null, positionLevel, industry, city);

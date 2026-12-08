@@ -13,6 +13,7 @@ import com.crm.service.SecurityHelper;
 import com.crm.service.EmsIdentityReview;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import java.util.Comparator;
 import java.util.Arrays;
@@ -22,7 +23,7 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/flagged-identities")
-@org.springframework.transaction.annotation.Transactional
+@Transactional
 public class FlaggedIdentityController {
 
     @Autowired
@@ -90,7 +91,18 @@ public class FlaggedIdentityController {
         return ResponseEntity.ok(allFlags);
     }
 
+    @GetMapping("/snapshot")
+    @Transactional(readOnly = true)
+    public ResponseEntity<?> getFlaggedIdentitySnapshot(
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        if (securityHelper.getAuthenticatedUser(authHeader) == null) {
+            return ResponseEntity.status(401).body("Unauthorized");
+        }
+        return ResponseEntity.ok(flaggedIdentityRepository.findAll());
+    }
+
     @GetMapping("/list")
+    @Transactional(readOnly = true)
     public ResponseEntity<?> getFlaggedIdentitiesList(
             @RequestParam(required = false) String search,
             @RequestParam(required = false) String status,
@@ -106,7 +118,7 @@ public class FlaggedIdentityController {
         int safePage = page == null || page < 1 ? 1 : page;
         int safeSize = size == null || size < 1 ? 10 : Math.min(size, 100);
 
-        List<FlaggedIdentity> filteredFlags = getNormalizedFlags().stream()
+        List<FlaggedIdentity> filteredFlags = flaggedIdentityRepository.findAll().stream()
                 .filter(flag -> matchesSearch(flag, search))
                 .filter(flag -> matchesStatus(flag, status))
                 .filter(flag -> matchesFlagReason(flag, flagReason))
@@ -128,6 +140,7 @@ public class FlaggedIdentityController {
     }
 
     @GetMapping("/filter-options")
+    @Transactional(readOnly = true)
     public ResponseEntity<?> getFlaggedIdentityFilterOptions(
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
@@ -342,45 +355,6 @@ public class FlaggedIdentityController {
             }
             databaseRepository.save(d);
         });
-    }
-
-    private List<FlaggedIdentity> getNormalizedFlags() {
-        List<FlaggedIdentity> allFlags = flaggedIdentityRepository.findAll();
-        List<Database> allDbs = databaseRepository.findAll();
-        boolean updatedAny = false;
-
-        for (FlaggedIdentity flag : allFlags) {
-            if (flag.getDatabase() == null && flag.getStatus() != FlagStatus.cleared) {
-                String flagPhoneDigits = suspiciousIdentityService.extractSubscriberDigits(flag.getPhoneUsed());
-                String flagEmail = safe(flag.getEmailUsed()).trim().toLowerCase(Locale.ROOT);
-
-                for (Database db : allDbs) {
-                    if (!DatabaseDestination.isExact(db.getDatabaseDestination(), flagScope(flag))) continue;
-                    boolean phoneMatch = false;
-                    if (!flagPhoneDigits.isEmpty() && db.getMobilePhone() != null) {
-                        String dbDigits = suspiciousIdentityService.extractSubscriberDigits(db.getMobilePhone());
-                        if (!dbDigits.isEmpty() && dbDigits.equals(flagPhoneDigits)) {
-                            phoneMatch = true;
-                        }
-                    }
-
-                    boolean emailMatch = false;
-                    if (!flagEmail.isEmpty() && db.getEmails() != null) {
-                        emailMatch = db.getEmails().stream().anyMatch(e -> e.getEmail() != null && e.getEmail().trim().equalsIgnoreCase(flagEmail));
-                    }
-
-                    if (phoneMatch || emailMatch) {
-                        flag.setDatabase(db);
-                        flaggedIdentityRepository.save(flag);
-                        updateDatabaseActiveStatus(db, flag.getStatus());
-                        updatedAny = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        return updatedAny ? flaggedIdentityRepository.findAll() : allFlags;
     }
 
     private boolean matchesSearch(FlaggedIdentity flag, String search) {

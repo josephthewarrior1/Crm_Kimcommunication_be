@@ -1,0 +1,111 @@
+package com.crm.controller;
+
+import com.crm.domain.AppUser;
+import com.crm.domain.Database;
+import com.crm.domain.DatabaseDestination;
+import com.crm.domain.DatabaseEmail;
+import com.crm.domain.FlagReason;
+import com.crm.domain.FlagStatus;
+import com.crm.domain.FlaggedIdentity;
+import com.crm.repository.DatabaseRepository;
+import com.crm.repository.EventParticipantRepository;
+import com.crm.repository.FlaggedIdentityRepository;
+import com.crm.service.SecurityHelper;
+import com.crm.service.SuspiciousIdentityService;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
+
+class FlaggedIdentityReadTest {
+    private final FlaggedIdentityController controller = new FlaggedIdentityController();
+    private final FlaggedIdentityRepository flags = mock(FlaggedIdentityRepository.class);
+    private final DatabaseRepository databases = mock(DatabaseRepository.class);
+    private final EventParticipantRepository participants = mock(EventParticipantRepository.class);
+    private final FlaggedIdentity confirmed = FlaggedIdentity.builder().id(17L).status(FlagStatus.confirmed)
+            .flagReason(FlagReason.duplicate_email).emailUsed("participant@example.invalid").build();
+    private final Database matchingContact = Database.builder().id(80L).isActive(true)
+            .databaseDestination(DatabaseDestination.COMPANY)
+            .emails(List.of(DatabaseEmail.builder().email("participant@example.invalid").build())).build();
+
+    @BeforeEach void configure() {
+        var security = mock(SecurityHelper.class);
+        when(security.getAuthenticatedUser("actor")).thenReturn(AppUser.builder().id(7L).build());
+        ReflectionTestUtils.setField(controller, "securityHelper", security);
+        ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
+        ReflectionTestUtils.setField(controller, "databaseRepository", databases);
+        ReflectionTestUtils.setField(controller, "eventParticipantRepository", participants);
+        ReflectionTestUtils.setField(controller, "suspiciousIdentityService", new SuspiciousIdentityService());
+    }
+
+    @Test void listFiltersPersistedFlagsWithoutLinkingExistingContacts() {
+        var suspected = FlaggedIdentity.builder().id(18L).status(FlagStatus.suspected).build();
+        when(flags.findAll()).thenReturn(List.of(suspected, confirmed));
+        when(databases.findAll()).thenReturn(List.of(matchingContact));
+
+        var response = controller.getFlaggedIdentitiesList("Example", "confirmed", "DUPLICATE_EMAIL", 1, 10, "actor");
+
+        assertEquals(200, response.getStatusCode().value());
+        var body = (Map<?, ?>) response.getBody();
+        assertEquals(List.of(confirmed), body.get("items"));
+        assertEquals(1, body.get("total"));
+        assertNull(confirmed.getDatabase());
+        assertTrue(matchingContact.getIsActive());
+        verify(flags).findAll();
+        verifyNoMoreInteractions(flags);
+        verifyNoInteractions(databases, participants);
+    }
+
+    @Test void snapshotAndOptionsOnlyReadPersistedFlagsAndStatusChoices() {
+        var cleared = FlaggedIdentity.builder().id(21L).status(FlagStatus.cleared).build();
+        when(flags.findAll()).thenReturn(List.of(confirmed, cleared));
+
+        var snapshot = controller.getFlaggedIdentitySnapshot("actor");
+        var options = controller.getFlaggedIdentityFilterOptions("actor");
+
+        assertEquals(200, snapshot.getStatusCode().value());
+        assertEquals(List.of(confirmed, cleared), snapshot.getBody());
+        assertEquals(200, options.getStatusCode().value());
+        assertTrue(((List<?>) ((Map<?, ?>) options.getBody()).get("statuses"))
+                .containsAll(List.of("suspected", "confirmed", "cleared")));
+        verify(flags).findAll();
+        verifyNoMoreInteractions(flags);
+        verifyNoInteractions(databases, participants);
+    }
+
+    @Test void unauthenticatedReadDoesNotTouchRepositories() {
+        assertEquals(401, controller.getFlaggedIdentitySnapshot(null).getStatusCode().value());
+        assertEquals(401, controller.getFlaggedIdentitiesList(null, null, null, 1, 10, null).getStatusCode().value());
+        assertEquals(401, controller.getFlaggedIdentityFilterOptions(null).getStatusCode().value());
+        verifyNoInteractions(flags, databases, participants);
+    }
+
+    @Test void legacyRootStillLinksAndAppliesConfirmedStatusForAuthorizedCaller() {
+        when(flags.findAll()).thenReturn(List.of(confirmed));
+        when(databases.findAll()).thenReturn(List.of(matchingContact));
+        when(databases.findById(80L)).thenReturn(Optional.of(matchingContact));
+
+        assertEquals(200, controller.getAllFlaggedIdentities("actor").getStatusCode().value());
+
+        assertSame(matchingContact, confirmed.getDatabase());
+        assertFalse(matchingContact.getIsActive());
+        verify(flags, times(2)).findAll();
+        verify(flags).save(confirmed);
+        verify(databases).save(matchingContact);
+        verifyNoInteractions(participants);
+    }
+}

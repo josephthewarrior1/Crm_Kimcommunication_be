@@ -213,14 +213,19 @@ class TagtogServiceTest {
         var deleteOnly = access(true, true, "CRM", true, false, false, true);
         var editDelete = access(true, true, "CRM", true, false, true, true);
         for (String method : List.of("GET", "HEAD")) {
-            for (String path : List.of("/api/flagged-identities", "/api/flagged-identities/list")) {
+            for (String path : List.of("/api/flagged-identities", "/api/flagged-identities/")) {
                 status(403, () -> TagtogService.requirePermission(readonly, "41", method, path));
                 status(403, () -> TagtogService.requirePermission(editOnly, "41", method, path));
                 status(403, () -> TagtogService.requirePermission(deleteOnly, "41", method, path));
                 TagtogService.requirePermission(editDelete, "41", method, path);
             }
         }
-        TagtogService.requirePermission(readonly, "41", "GET", "/api/flagged-identities/filter-options");
+        for (String method : List.of("GET", "HEAD")) {
+            for (String path : List.of("/api/flagged-identities/list", "/api/flagged-identities/filter-options",
+                    "/api/flagged-identities/snapshot")) {
+                TagtogService.requirePermission(readonly, "41", method, path);
+            }
+        }
         status(403, () -> TagtogService.requirePermission(deleteOnly, "41", "DELETE", "/api/flagged-identities/17"));
         status(403, () -> TagtogService.requirePermission(editOnly, "41", "DELETE", "/api/flagged-identities/17"));
         TagtogService.requirePermission(editDelete, "41", "DELETE", "/api/flagged-identities/17");

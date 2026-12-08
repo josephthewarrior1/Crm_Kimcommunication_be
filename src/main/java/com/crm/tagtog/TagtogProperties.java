@@ -7,6 +7,7 @@ import org.springframework.stereotype.Component;
 public class TagtogProperties {
     @Value("${tagtog.sso.enabled:${TAGTOG_SSO_ENABLED:false}}") public boolean enabled;
     @Value("${tagtog.sso.iam-base-url:${TAGTOG_IAM_BASE_URL:http://127.0.0.1:8181}}") public String iamBaseUrl;
+    @Value("${tagtog.profile.iam-base-url:${TAGTOG_PROFILE_IAM_BASE_URL:}}") public String profileIamBaseUrl;
     @Value("${tagtog.sso.issuer:${TAGTOG_IAM_ISSUER:http://127.0.0.1:8181}}") public String issuer;
     @Value("${tagtog.sso.client-id:${TAGTOG_SSO_CLIENT_ID:crm-local}}") public String clientId;
     @Value("${tagtog.sso.client-secret:${TAGTOG_SSO_CLIENT_SECRET:}}") public String clientSecret;

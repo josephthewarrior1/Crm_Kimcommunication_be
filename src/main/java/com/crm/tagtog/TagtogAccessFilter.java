@@ -53,6 +53,8 @@ public class TagtogAccessFilter extends OncePerRequestFilter {
     }
 
     private boolean exempt(String method, String path) {
+        // This self-only read validates a Portal IAM bearer before any native profile exists.
+        if ("GET".equals(method) && path.equals("/api/tagtog/profile-readiness")) return true;
         if (("GET".equals(method) || "PUT".equals(method))
                 && path.matches("/api/tagtog/management/users/[^/]+/(account|permissions)")) return true;
         if ("POST".equals(method) && (path.equals("/api/tagtog/exchange") || path.equals("/api/auth/logout"))) return true;

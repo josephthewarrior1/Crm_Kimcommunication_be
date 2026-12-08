@@ -36,6 +36,59 @@ public class TagtogIamClient {
                 "subject", subject, "ssoSessionId", sessionId));
     }
 
+    public String profileSubject(String authorization) {
+        config.requireEnabled();
+        if (authorization == null || !authorization.startsWith("Bearer ")
+                || authorization.length() <= 7 || authorization.length() > 8192) {
+            throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "Sign in with TAGTOG");
+        }
+        try {
+            JsonNode user = profileGet("/api/me", authorization);
+            JsonNode subject = user.path("id");
+            if (!subject.isIntegralNumber() || !subject.canConvertToLong() || subject.longValue() <= 0
+                    || !"ACTIVE".equals(user.path("status").asText())) {
+                throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "An active TAGTOG session is required");
+            }
+            // Older IAM self profiles omit actorType. The application directory below
+            // excludes service identities and must confirm this exact CRM enrollment.
+            JsonNode actorType = user.get("actorType");
+            if ((actorType != null && !"HUMAN".equals(actorType.textValue())) || user.path("platformAdmin").asBoolean(false)
+                    || user.path("passwordChangeRequired").asBoolean(false)) throw profileDenied();
+            TagtogCompanyScope.requireIdentity(config, user);
+            JsonNode applications = profileGet("/api/me/applications", authorization);
+            if (!applications.isArray()) throw unavailable();
+            int matches = 0;
+            for (JsonNode application : applications) {
+                JsonNode companyId = application.path("companyId");
+                if ("crm".equals(application.path("id").textValue())
+                        && config.clientId.equals(application.path("clientId").textValue())
+                        && config.redirectUri.equals(application.path("redirectUri").textValue())
+                        && companyId.isIntegralNumber() && companyId.canConvertToLong()
+                        && config.companyId.equals(companyId.longValue())) matches++;
+            }
+            if (matches != 1) throw profileDenied();
+            return subject.asText();
+        } catch (TagtogException ex) { throw ex; }
+        catch (RestClientResponseException ex) {
+            if (ex.getStatusCode().value() == 401) {
+                throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "Sign in again with TAGTOG");
+            }
+            if (ex.getStatusCode().value() == 403) throw profileDenied();
+            throw unavailable();
+        } catch (RuntimeException ex) { throw unavailable(); }
+    }
+
+    private JsonNode profileGet(String path, String authorization) {
+        String base = config.profileIamBaseUrl;
+        if (base == null || base.isBlank()) base = config.iamBaseUrl;
+        return unwrap(http.get().uri(endpoint(base, path)).header(HttpHeaders.AUTHORIZATION, authorization)
+                .retrieve().body(JsonNode.class));
+    }
+
+    private static TagtogException profileDenied() {
+        return new TagtogException(403, "CRM_ACCESS_DENIED", "Current TAGTOG permissions do not allow CRM access");
+    }
+
     public void requireSuperAdmin(String authorization) {
         platformAdministrator(authorization);
     }
@@ -129,11 +182,15 @@ public class TagtogIamClient {
     }
 
     private URI endpoint(String path) {
-        URI uri = URI.create(config.iamBaseUrl);
+        return endpoint(config.iamBaseUrl, path);
+    }
+
+    private URI endpoint(String base, String path) {
+        URI uri = URI.create(base);
         boolean local = "127.0.0.1".equals(uri.getHost()) || "localhost".equals(uri.getHost()) || "::1".equals(uri.getHost());
         if (uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
                 || !("https".equals(uri.getScheme()) || ("http".equals(uri.getScheme()) && local))) throw unavailable();
-        return URI.create(config.iamBaseUrl.replaceAll("/+$", "") + path);
+        return URI.create(base.replaceAll("/+$", "") + path);
     }
 
     private JsonNode unwrap(JsonNode response) {

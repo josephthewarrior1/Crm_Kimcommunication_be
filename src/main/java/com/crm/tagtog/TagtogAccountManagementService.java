@@ -1,5 +1,6 @@
 package com.crm.tagtog;
 
+import com.crm.domain.Role;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -39,6 +40,7 @@ public class TagtogAccountManagementService {
     private record Native(long id, String username, String email, String name) {}
     private record Link(Native user, boolean suspended, String revision) {}
     private record Identity(String email, String name) {}
+    private record OnboardLink(long nativeId, boolean suspended, String revision) {}
     private record Snapshot(Account document, Link link, List<Native> available) {}
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -109,26 +111,21 @@ public class TagtogAccountManagementService {
 
     /** Native roles remain owned by CRM. The caller has already resolved the target and administrator with IAM. */
     @Transactional
-    public Map<String, Object> onboard(String subject, TagtogIamClient.StaffIdentity staff, Long requestedNativeId) {
+    public Map<String, Object> onboard(String subject, TagtogIamClient.StaffIdentity staff, Long requestedNativeId, Role initialRole) {
         db.query("SELECT pg_advisory_xact_lock(185109003, 1)", rs -> {});
         // Serialize with native profile edits as well as central imports while validating a normalized email.
         db.query("SELECT public.crm_tagtog_lock_native_users()", rs -> {});
-        var links = db.query("""
-                SELECT l.crm_user_id, NOT l.management_suspended AND EXISTS
-                    (SELECT FROM public.user_roles r WHERE r.user_id=l.crm_user_id) AS active
-                FROM public.tagtog_identity_links l WHERE l.issuer=? AND l.subject=? FOR UPDATE
-                """, (rs, index) -> Map.<String,Object>of("subject", subject, "crmUserId", rs.getLong(1),
-                        "active", rs.getBoolean(2)), config.issuer, subject);
-        if (!links.isEmpty()) {
-            if (requestedNativeId != null && !requestedNativeId.equals(links.get(0).get("crmUserId"))) throw staffLinkConflict();
-            return links.get(0);
+        OnboardLink link = onboardLink(subject, true);
+        if (link != null) {
+            if (requestedNativeId != null && requestedNativeId != link.nativeId()) throw staffLinkConflict();
+            return onboardResult(subject, link.nativeId(), link.suspended());
         }
         var matches = db.queryForList("SELECT id FROM public.app_users WHERE lower(btrim(email))=? ORDER BY id",
                 Long.class, staff.email());
         long id;
         if (matches.isEmpty()) {
             if (requestedNativeId != null) throw staffLinkConflict();
-            id = createStaffUser(subject, new Identity(staff.email(), staff.name()));
+            id = createStaffUser(subject, new Identity(staff.email(), staff.name()), initialRole);
         } else {
             if (matches.size() != 1) throw staffLinkConflict();
             id = matches.get(0);
@@ -140,9 +137,40 @@ public class TagtogAccountManagementService {
         linkNative(subject, id);
         db.update("INSERT INTO public.tagtog_crm_account_changes(issuer,subject,native_id,actor_subject,action) VALUES (?,?,?,?,?)",
                 config.issuer, subject, id, staff.actorId(), matches.isEmpty() ? "create" : "link");
-        boolean active = Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT FROM public.user_roles WHERE user_id=?)",
-                Boolean.class, id));
-        return Map.of("subject", subject, "crmUserId", id, "active", active);
+        return onboardResult(subject, id, false);
+    }
+
+    public record ProfileReadiness(String subject, long companyId, boolean linked, boolean ready, boolean canManageSettings) {}
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public ProfileReadiness profileReadiness(String subject) {
+        OnboardLink link = onboardLink(subject, false);
+        if (link == null) return new ProfileReadiness(subject, config.companyId, false, false, false);
+        List<String> roles = nativeRoles(link.nativeId());
+        boolean ready = !link.suspended() && link.revision() != null && !roles.isEmpty();
+        return new ProfileReadiness(subject, config.companyId, true, ready, ready && roles.contains(Role.ADMIN.name()));
+    }
+
+    private OnboardLink onboardLink(String subject, boolean lock) {
+        var links = db.query("""
+                SELECT crm_user_id, management_suspended, link_version
+                FROM public.tagtog_identity_links WHERE issuer=? AND subject=?
+                """ + (lock ? " FOR UPDATE" : ""),
+                (rs, index) -> new OnboardLink(rs.getLong(1), rs.getBoolean(2), rs.getString(3)), config.issuer, subject);
+        return links.isEmpty() ? null : links.get(0);
+    }
+
+    private List<String> nativeRoles(long id) {
+        return db.queryForList("""
+                SELECT r.role FROM public.user_roles r
+                JOIN public.app_users u ON u.id=r.user_id
+                WHERE u.id=? ORDER BY r.role
+                """, String.class, id);
+    }
+
+    private Map<String, Object> onboardResult(String subject, long id, boolean suspended) {
+        List<String> roles = nativeRoles(id);
+        return Map.of("subject", subject, "crmUserId", id, "active", !suspended && !roles.isEmpty(), "roles", roles);
     }
 
     private static TagtogException staffLinkConflict() {
@@ -158,7 +186,7 @@ public class TagtogAccountManagementService {
         if (action.equals("create") && selected.equals("none") && !confirmed) {
             if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT FROM public.app_users WHERE lower(btrim(email))=?)",
                     Boolean.class, identity.email()))) throw collision();
-            nativeId = createStaffUser(subject, identity);
+            nativeId = createStaffUser(subject, identity, Role.USER);
         } else if (action.equals("link") && confirmed) {
             long selectedId = TagtogRoleManagementService.positiveId(selected);
             Native nativeUser = available.stream().filter(row -> row.id() == selectedId).findFirst().orElseThrow(TagtogAccountManagementService::collision);
@@ -172,11 +200,11 @@ public class TagtogAccountManagementService {
         return nativeId;
     }
 
-    private long createStaffUser(String subject, Identity identity) {
+    private long createStaffUser(String subject, Identity identity, Role role) {
         // The native login column is required for legacy data. This marker cannot match a bcrypt password.
         long nativeId = db.queryForObject("INSERT INTO public.app_users(username,email,full_name,password,created_at) VALUES (?,?,?,'!tagtog-sso!',CURRENT_TIMESTAMP) RETURNING id",
                 Long.class, "tagtog-" + subject, identity.email(), identity.name());
-        db.update("INSERT INTO public.user_roles(user_id,role) VALUES (?,'USER')", nativeId);
+        db.update("INSERT INTO public.user_roles(user_id,role) VALUES (?,?)", nativeId, role.name());
         return nativeId;
     }
 

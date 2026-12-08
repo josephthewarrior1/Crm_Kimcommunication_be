@@ -41,6 +41,13 @@ class TagtogAccessFilterTest {
         assertEquals(401,request("POST","/api/event-participants/emails/track/17",null).getStatus());
         assertEquals(401,request("GET","/api/tagtog/exchange",null).getStatus());
     }
+    @Test void onlyTheExactReadinessGetUsesItsPortalTokenChecks() throws Exception {
+        assertEquals(200, request("GET","/api/tagtog/profile-readiness","Bearer portal").getStatus());
+        verifyNoInteractions(service);
+        assertEquals(401, request("POST","/api/tagtog/profile-readiness",null).getStatus());
+        assertEquals(401, request("GET","/api/tagtog/profile-readiness/2",null).getStatus());
+    }
+
     @Test void bearerBoundSessionStillPassesToExistingLocalRoleChecks() throws Exception {
         String token="t".repeat(43);var response=request("DELETE","/api/databases/5","Bearer "+token);
         assertEquals(200,response.getStatus());verify(service).authorize(token,"DELETE","/api/databases/5");verify(chain).doFilter(any(),any());

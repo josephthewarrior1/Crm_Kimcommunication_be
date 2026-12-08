@@ -1,5 +1,6 @@
 package com.crm.tagtog;
 
+import com.crm.domain.Role;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.ResponseEntity;
@@ -18,21 +19,40 @@ public class TagtogStaffProvisionController {
         this.accounts = accounts;
     }
 
+    @GetMapping("/api/tagtog/profile-readiness")
+    public ResponseEntity<TagtogAccountManagementService.ProfileReadiness> profileReadiness(
+            @RequestHeader(value="Authorization", required=false) String authorization) {
+        String subject = iam.profileSubject(authorization);
+        owner.verify();
+        return ResponseEntity.ok().header("Cache-Control", "no-store").body(accounts.profileReadiness(subject));
+    }
+
     @PostMapping("/api/tagtog/admin/links/{subject}/provision")
     public Map<String,Object> provision(@PathVariable String subject,
             @RequestHeader(value="Authorization", required=false) String authorization,
             @RequestBody(required=false) JsonNode body) {
         TagtogRoleManagementService.positiveId(subject);
         Long selected = null;
+        Role initialRole = Role.USER;
         if (body != null && (!body.isObject() || !body.isEmpty())) {
-            JsonNode existing = body.path("existingUserId");
-            if (!body.isObject() || body.size() != 1 || !existing.isIntegralNumber() || !existing.canConvertToLong() || existing.longValue() <= 0)
-                throw new TagtogException(422, "CRM_STAFF_INPUT_INVALID", "Select a valid matching CRM account");
-            selected = existing.longValue();
+            if (!body.isObject() || body.size() != 1) throw invalid();
+            if (body.has("initialRole")) {
+                String role = body.path("initialRole").textValue();
+                if (!"USER".equals(role) && !"ADMIN".equals(role)) throw invalid();
+                initialRole = Role.valueOf(role);
+            } else {
+                JsonNode existing = body.path("existingUserId");
+                if (!existing.isIntegralNumber() || !existing.canConvertToLong() || existing.longValue() <= 0) throw invalid();
+                selected = existing.longValue();
+            }
         }
         var identity = iam.crmStaff(authorization, subject);
         owner.verify();
-        return accounts.onboard(subject, identity, selected);
+        return accounts.onboard(subject, identity, selected, initialRole);
+    }
+
+    private static TagtogException invalid() {
+        return new TagtogException(422, "CRM_STAFF_INPUT_INVALID", "Select a valid matching CRM account or an initial CRM role");
     }
 
     @ExceptionHandler(TagtogException.class)

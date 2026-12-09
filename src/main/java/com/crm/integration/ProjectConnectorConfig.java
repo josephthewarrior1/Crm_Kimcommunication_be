@@ -27,6 +27,12 @@ public class ProjectConnectorConfig {
     Clock clock = Clock.systemUTC();
     public ProjectConnectorConfig(TagtogProperties login, JdbcTemplate jdbc) { this.login=login; this.jdbc=jdbc; }
     public record Scope(long companyId, UUID datasetId, UUID pmsDatasetId, UUID emsDatasetId) {}
+    @Value("${TAGTOG_PROJECT_CONNECTOR_SCOPED:false}") boolean scoped;
+    ScopedSync limit(){return scoped ? ScopedSync.read(jdbc) : null;}
+    String updateMapping(String sql) {
+        if (!sql.startsWith("UPDATE public.tagtog_crm_")) throw new IllegalArgumentException("Unexpected mapping table");
+        return scoped ? sql.replace("UPDATE public.tagtog_crm_", "UPDATE tagtog_scoped_sync.tagtog_crm_") : sql;
+    }
     boolean tagtogEnabled(){return login.enabled;}
     public Scope scope() {
         if (!enabled) throw new TagtogException(404,"CONNECTOR_DISABLED","Project connector is disabled");
@@ -44,6 +50,7 @@ public class ProjectConnectorConfig {
     }
     public void verify(String raw, String time, String signature, String method, String uri) {
         scope();
+        if (scoped) limit().route(method,uri);
         if (raw==null || raw.getBytes(StandardCharsets.UTF_8).length>2_000_000)
             throw new TagtogException(413,"CONNECTOR_TOO_LARGE","Connector snapshot is too large");
         long seconds;

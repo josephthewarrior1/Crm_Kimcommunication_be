@@ -66,7 +66,7 @@ public class ProjectConnectorService {
                 else if(person.emailId!=null && !email(person.reg.email()).isEmpty() && !email(person.reg.email()).equals(person.emailCurrent.path("email").asText())){
                     jdbc.update("UPDATE public.database_emails SET email=?,domain=? WHERE id=?",email(person.reg.email()),domain(email(person.reg.email())),person.emailId);updated++;
                 }
-                jdbc.update("UPDATE public.tagtog_crm_person_links SET profile_snapshot=?::jsonb,email_id=?,email_snapshot=?::jsonb WHERE company_id=? AND ems_dataset_id=? AND source_person_key=? AND destination=?",text(profile(person.contactId)),person.emailId,text(person.emailId==null?null:emailRow(person.emailId)),p.scope.companyId(),p.scope.emsDatasetId(),person.key,p.destination);
+                jdbc.update(config.updateMapping("UPDATE public.tagtog_crm_person_links SET profile_snapshot=?::jsonb,email_id=?,email_snapshot=?::jsonb WHERE company_id=? AND ems_dataset_id=? AND source_person_key=? AND destination=?"),text(profile(person.contactId)),person.emailId,text(person.emailId==null?null:emailRow(person.emailId)),p.scope.companyId(),p.scope.emsDatasetId(),person.key,p.destination);
             }else skipped++;
         }
         int sourceTimeUpdates=0;
@@ -82,22 +82,24 @@ public class ProjectConnectorService {
                 if(reg.managed && !reg.desired.equals(reg.current)){
                     jdbc.update("UPDATE public.event_participants SET participant_status=?,attendance_status=?,confirmation_status=?,pre_event_approval_status=?,updated_at=LOCALTIMESTAMP WHERE id=?",reg.desired.path("participant_status").asText(),reg.desired.path("attendance_status").asText(),reg.desired.path("confirmation_status").asText(),reg.desired.path("pre_event_approval_status").asText(),participantId);updated++;
                 }else skipped++;
-                jdbc.update("UPDATE public.tagtog_crm_registration_links SET participant_snapshot=?::jsonb,source_snapshot=?::jsonb,destination=? WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=? AND registration_id=?",reg.managed?text(participant(participantId)):null,text(SourceRegistrationTime.legacyRegistration(json,reg.reg)),p.destination,p.scope.companyId(),p.scope.pmsDatasetId(),request.sourceProjectId(),reg.reg.registrationId());
+                jdbc.update(config.updateMapping("UPDATE public.tagtog_crm_registration_links SET participant_snapshot=?::jsonb,source_snapshot=?::jsonb,destination=? WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=? AND registration_id=?"),reg.managed?text(participant(participantId)):null,text(SourceRegistrationTime.legacyRegistration(json,reg.reg)),p.destination,p.scope.companyId(),p.scope.pmsDatasetId(),request.sourceProjectId(),reg.reg.registrationId());
             }
             sourceTimeUpdates+=saveSourceRegistrationTime(p,reg,participantId);
         }
-        jdbc.update("UPDATE public.tagtog_crm_project_links SET version=?,source_hash=?,payload_hash=?,event_snapshot=?::jsonb,source_snapshot=?::jsonb,destination=?,updated_at=now() WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=?",version,request.sourceHash(),p.payloadHash,p.eventManaged?text(event(eventId)):null,text(json.valueToTree(request.project())),p.destination,p.scope.companyId(),p.scope.pmsDatasetId(),request.sourceProjectId());
+        jdbc.update(config.updateMapping("UPDATE public.tagtog_crm_project_links SET version=?,source_hash=?,payload_hash=?,event_snapshot=?::jsonb,source_snapshot=?::jsonb,destination=?,updated_at=now() WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=?"),version,request.sourceHash(),p.payloadHash,p.eventManaged?text(event(eventId)):null,text(json.valueToTree(request.project())),p.destination,p.scope.companyId(),p.scope.pmsDatasetId(),request.sourceProjectId());
         audit.recordUserAction(actor,"TAGTOG_CONNECTOR","SYNC_PROJECT",eventId,request.project().name(),"Linked PMS project "+request.sourceProjectId()+" to EMS event "+request.emsEventId()+"; version "+version+"; created="+created+", updated="+updated+", linked="+linked);
         var result=view(p.scope,project(p.scope,request.sourceProjectId()));result.put("counts",countsWithSourceTimes(created,updated,linked,skipped,false,sourceTimeUpdates));return result;
     }
     private int saveSourceRegistrationTime(Plan plan,RegistrationPlan registration,Long participantId) {
         var instant=SourceRegistrationTime.parse(registration.reg.registeredAt());
-        if(instant==null)return 0; // An older/missing clock never clears a known source instant.
+        if(instant==null || !sourceTimeNeeded(registration.reg,registration.mapping))return 0; // An older/missing clock never clears a known source instant.
         if(participantId==null)throw conflict("Source registration time requires its existing native participant binding");
         String value=instant.toString();
-        return jdbc.update("UPDATE public.tagtog_crm_registration_links SET source_registered_at=?::timestamptz WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=? AND registration_id=? AND participant_id=? AND source_registered_at IS DISTINCT FROM ?::timestamptz",value,plan.scope.companyId(),plan.scope.pmsDatasetId(),plan.request.sourceProjectId(),registration.reg.registrationId(),participantId,value);
+        return jdbc.update(config.updateMapping("UPDATE public.tagtog_crm_registration_links SET source_registered_at=?::timestamptz WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=? AND registration_id=? AND participant_id=? AND source_registered_at IS DISTINCT FROM ?::timestamptz"),value,plan.scope.companyId(),plan.scope.pmsDatasetId(),plan.request.sourceProjectId(),registration.reg.registrationId(),participantId,value);
     }
     private Plan plan(ProjectConnectorRequest req,AppUser actor,boolean applying){
+        var limit=config.limit();
+        if(limit!=null)limit.payload(req,actor);
         validate(req,actor,applying);var s=config.scope();var p=new Plan(req,s);p.existing=project(s,req.sourceProjectId());
         long version=p.existing==null?0:num(p.existing,"version");
         if(req.expectedVersion()!=version)p.add("VERSION_CONFLICT","Project mapping changed; reload the link before applying");
@@ -176,6 +178,13 @@ public class ProjectConnectorService {
         if(!decisions.isEmpty())p.add("UNKNOWN_CONTACT_DECISION","A contact selection does not belong to this roster");
         for(var group:sourceEmails.values())if(group.size()>1 && group.stream().anyMatch(person->person.contactId==null))for(var person:group){p.personConflict("DUPLICATE_SOURCE_EMAIL","Several source people share this email; select existing CRM contacts explicitly",person);if(p.candidates.stream().noneMatch(c->person.key.equals(c.get("sourcePersonKey")))){var c=new LinkedHashMap<String,Object>();c.put("sourcePersonKey",person.key);c.put("registrationId",person.reg.registrationId());c.put("email",email(person.reg.email()));c.put("contacts",List.of());p.candidates.add(c);}}
         p.payloadHash=payloadHash(req,p.destination);
+        if(limit!=null){
+            if(p.existing==null || p.eventManaged || !"PARTICIPANT".equals(p.destination)
+                || !Objects.equals(p.eventId,limit.crmEvent()) || p.registrations.size()!=1) throw ScopedSync.denied();
+            var row=p.registrations.get(0);
+            if(row.mapping==null || row.person.mapping==null || !Objects.equals(row.participantId,limit.participant())
+                || !Objects.equals(row.person.contactId,limit.contact()) || !Objects.equals(row.person.key,limit.personKey())) throw ScopedSync.denied();
+        }
         return p;
     }
     private Object previewView(Plan p){

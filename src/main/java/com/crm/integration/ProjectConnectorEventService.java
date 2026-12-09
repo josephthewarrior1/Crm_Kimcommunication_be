@@ -28,6 +28,7 @@ public class ProjectConnectorEventService {
 
     public Map<String, Object> context(long eventId, AppUser actor) {
         var scope = config.scope();
+        if (config.scoped) config.limit().event(eventId, actor);
         if (eventId <= 0) throw new TagtogException(400, "CONNECTOR_INVALID_EVENT", "Choose a valid CRM event");
         if (actor == null || actor.getId() == null || actor.getId() <= 0 || actor.getRoles() == null || actor.getRoles().isEmpty())
             throw new TagtogException(401, "TAGTOG_LOGIN_REQUIRED", "Sign in through TAGTOG to access CRM");

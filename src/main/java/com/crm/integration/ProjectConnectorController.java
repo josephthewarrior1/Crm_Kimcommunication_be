@@ -33,6 +33,7 @@ public class ProjectConnectorController {
     private AppUser actor(HttpServletRequest request){
         config.scope();
         AppUser user=login.authorize(TagtogService.bearer(request.getHeader("Authorization")),request.getMethod(),request.getRequestURI());
+        if(config.scoped)config.limit().principal(user);
         if(user.getRoles()==null || !(user.getRoles().contains(Role.ADMIN)||user.getRoles().contains(Role.MANAGER)))
             throw new TagtogException(403,"CONNECTOR_MANAGER_REQUIRED","A CRM administrator or manager is required");
         return user;

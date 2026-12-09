@@ -113,6 +113,8 @@ public class ProjectConnectorService {
             if(!Objects.equals(req.crmClientCompanyId(),nullableNumber(p.existing.get("client_company_id"))))p.add("CLIENT_BINDING_IMMUTABLE","The selected CRM customer company cannot be replaced");
         }
         if(p.eventId!=null){
+            if (!ProjectConnectorEventService.canSyncEvent(actor, p.eventId))
+                throw new TagtogException(403, "CONNECTOR_EVENT_ACCESS_DENIED", "Current CRM access does not allow syncing this event");
             if(applying)lock("events",p.eventId);
             p.eventCurrent=event(p.eventId);
             if(p.eventCurrent==null)p.add("EVENT_MISSING","Selected or mapped CRM event does not exist");

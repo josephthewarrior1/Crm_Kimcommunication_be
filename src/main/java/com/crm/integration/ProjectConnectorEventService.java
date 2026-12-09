@@ -45,6 +45,8 @@ public class ProjectConnectorEventService {
         result.put("companyId", scope.companyId());
         result.put("datasetId", scope.datasetId());
         result.put("eventId", eventId);
+        result.put("canSync", canSyncEvent(actor, eventId));
+        result.put("canBindSource", actor.getRoles().contains(Role.ADMIN));
         result.put("linked", !rows.isEmpty());
         result.put("updatedAt", null);
         if (rows.isEmpty()) return result;
@@ -59,6 +61,13 @@ public class ProjectConnectorEventService {
         result.put("version", positive(row, "version"));
         result.put("updatedAt", timestamp(row.get("updated_at")));
         return result;
+    }
+
+    static boolean canSyncEvent(AppUser actor, long eventId) {
+        if (actor == null || actor.getRoles() == null) return false;
+        return actor.getRoles().contains(Role.ADMIN) ||
+                (actor.getRoles().contains(Role.MANAGER) && actor.getAllowedEventIds() != null &&
+                        actor.getAllowedEventIds().contains(eventId));
     }
 
     private static long positive(Map<String, Object> row, String key) {

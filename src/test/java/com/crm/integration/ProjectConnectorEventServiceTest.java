@@ -72,7 +72,8 @@ class ProjectConnectorEventServiceTest {
         assertNull(context.get("updatedAt"));
         assertFalse(context.containsKey("pmsProjectId"));
         assertFalse(context.containsKey("emsEventId"));
-        assertEquals(5, context.size());
+        assertEquals(true, context.get("canSync"));
+        assertEquals(true, context.get("canBindSource"));
         verify(jdbc).queryForList(contains("WHERE company_id=? AND event_id=?"), eq(3L), eq(18L));
     }
 
@@ -104,7 +105,10 @@ class ProjectConnectorEventServiceTest {
             assertEquals(403, assertThrows(TagtogException.class, () -> service.context(18, actor)).status);
             verifyNoInteractions(jdbc);
             actor.setAllowedEventIds(Set.of(18L));
-            assertEquals(false, service.context(18, actor).get("linked"));
+            var context = service.context(18, actor);
+            assertEquals(false, context.get("linked"));
+            assertEquals(role == Role.MANAGER, context.get("canSync"));
+            assertEquals(false, context.get("canBindSource"));
             clearInvocations(jdbc);
         }
     }

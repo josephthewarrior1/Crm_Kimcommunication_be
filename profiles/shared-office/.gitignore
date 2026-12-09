@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.jar
+*.env
+*.dump
+*-offices.json
+shared-schema.sql

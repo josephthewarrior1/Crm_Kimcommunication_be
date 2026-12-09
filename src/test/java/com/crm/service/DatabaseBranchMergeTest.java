@@ -21,7 +21,7 @@ class DatabaseBranchMergeTest {
                 "first_name", "Budi", "last_name", "Santoso", "mobile_phone", "08123456789"));
         Map<String, Object> source = new LinkedHashMap<>(target);
         source.put("id", 2L); source.put("branch_id", 20L);
-        when(jdbc.query(eq("SELECT row_to_json(row_data)::text FROM (SELECT * FROM databases WHERE id IN (?,?) ORDER BY id) row_data"),
+        when(jdbc.query(eq("SELECT row_to_json(row_data)::text FROM (SELECT * FROM databases WHERE id IN (?,?) ORDER BY id FOR UPDATE) row_data"),
                 org.mockito.ArgumentMatchers.<RowMapper<Map<String, Object>>>any(), eq(1L), eq(2L)))
                 .thenReturn(List.of(target, source));
         var service = new DatabaseMergeService(jdbc, new ObjectMapper());

@@ -1,0 +1,373 @@
+--- a/src/main/java/com/crm/integration/ProjectConnectorClassificationService.java
++++ b/src/main/java/com/crm/integration/ProjectConnectorClassificationService.java
+@@ -202,7 +202,7 @@
+     private String proof(Plan p,AppUser actor,String expiresAt){
+         var state=new ArrayList<Object>();Collections.addAll(state,p.scope,actor.getId(),p.projectId,p.eventId,p.destination,expiresAt,p.link.get("row_json"),p.event.get("row_json"),p.participants,p.registrations,p.conflicts,p.copies,p.reassigned,p.emailCopies,p.flagCopies,p.removalCopies);
+         for(Person person:p.people.values())Collections.addAll(state,person.profile,person.emails,person.flags,person.removals,person.mappings,person.target,person.targetEmails,person.targetFlags,person.targetRemovals,person.company,person.branch,person.group);
+-        try{Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(config.secret.getBytes(StandardCharsets.UTF_8),"HmacSHA256"));return HexFormat.of().formatHex(mac.doFinal(json.writeValueAsBytes(state)));}catch(Exception ex){throw new IllegalStateException("Classification proof unavailable");}
++        try{Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(config.officeSecret().getBytes(StandardCharsets.UTF_8),"HmacSHA256"));return HexFormat.of().formatHex(mac.doFinal(json.writeValueAsBytes(state)));}catch(Exception ex){throw new IllegalStateException("Classification proof unavailable");}
+     }
+     private Map<String,Object> one(String sql,Object...args){var rows=db.queryForList(sql,args);if(rows.size()>1)throw changed("The reviewed relationship is ambiguous");return rows.isEmpty()?null:rows.get(0);}
+     private JsonNode node(Object value){if(value==null)return null;try{return json.readTree(value.toString());}catch(Exception ex){throw new IllegalStateException("Invalid saved connector snapshot");}}
+--- a/src/main/java/com/crm/integration/ProjectConnectorConfig.java
++++ b/src/main/java/com/crm/integration/ProjectConnectorConfig.java
+@@ -30,18 +30,21 @@
+     boolean tagtogEnabled(){return login.enabled;}
+     public Scope scope() {
+         if (!enabled) throw new TagtogException(404,"CONNECTOR_DISABLED","Project connector is disabled");
+-        if (!login.enabled || login.companyId==null || login.companyId<=0 || secret==null || secret.length()<32)
+-            throw new TagtogException(503,"CONNECTOR_UNAVAILABLE","Project connector configuration is incomplete");
+-        UUID pms=uuid(pmsDataset), ems=uuid(emsDataset);
+-        List<Map<String,Object>> rows=jdbc.queryForList("SELECT id,application,company_id,dataset_id FROM tagtog.instance_owner");
+-        if (rows.size()!=1 || !(rows.get(0).get("id") instanceof Number id) || id.longValue()!=1
+-                || !"CRM".equals(rows.get(0).get("application"))
+-                || !(rows.get(0).get("company_id") instanceof Number company) || company.longValue()!=login.companyId
+-                || !(rows.get(0).get("dataset_id") instanceof UUID dataset) || dataset.equals(new UUID(0,0)))
+-            throw new TagtogException(503,"CONNECTOR_OWNER_MISMATCH","CRM database ownership differs");
+-        if(dataset.equals(pms)||dataset.equals(ems)||pms.equals(ems))throw new TagtogException(503,"CONNECTOR_UNAVAILABLE","Connector datasets must be distinct");
+-        return new Scope(login.companyId,dataset,pms,ems);
++        if (!login.enabled) throw new TagtogException(403,"CONNECTOR_DISABLED","TAGTOG login is required");
++        var rows=jdbc.queryForList("SELECT id,application,company_id,dataset_id,tagtog.office_id() AS bound_id FROM tagtog.instance_owner");
++        if (rows.size()!=1) throw unavailable();
++        var row=rows.get(0);
++        if (!"CRM".equals(row.get("application")) || !(row.get("id") instanceof Number id) || id.longValue()!=1 ||
++            !(row.get("company_id") instanceof Number company) || !(row.get("bound_id") instanceof Number bound) ||
++            company.longValue()!=bound.longValue() || !(row.get("dataset_id") instanceof UUID dataset)) throw unavailable();
++        long office=company.longValue();
++        UUID pms=OfficeSyncRegistry.dataset(office,"pmsDatasetId"), ems=OfficeSyncRegistry.dataset(office,"emsDatasetId");
++        if (!dataset.equals(OfficeSyncRegistry.dataset(office,"crmDatasetId")) ||
++            dataset.equals(pms) || dataset.equals(ems) || pms.equals(ems)) throw unavailable();
++        return new Scope(office,dataset,pms,ems);
+     }
++    private static TagtogException unavailable(){return new TagtogException(503,"CONNECTOR_OWNER_MISMATCH","CRM database ownership differs");}
++    String officeSecret(){return OfficeSyncRegistry.key(scope().companyId(),"crmSecret");}
+     public void verify(String raw, String time, String signature, String method, String uri) {
+         scope();
+         if (raw==null || raw.getBytes(StandardCharsets.UTF_8).length>2_000_000)
+@@ -53,7 +56,7 @@
+         if (!("POST".equals(method) || "GET".equals(method) && raw.isEmpty())) throw denied();
+         String message=time+"\n"+method+"\n"+uri+"\n"+sha(raw);
+         try {
+-            Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8),"HmacSHA256"));
++            Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(officeSecret().getBytes(StandardCharsets.UTF_8),"HmacSHA256"));
+             if (!MessageDigest.isEqual(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)),HexFormat.of().parseHex(signature))) throw denied();
+         } catch (TagtogException ex) { throw ex; } catch (Exception ex) { throw new IllegalStateException("Connector signature verification unavailable"); }
+     }
+--- a/src/main/java/com/crm/service/DatabaseMergeService.java
++++ b/src/main/java/com/crm/service/DatabaseMergeService.java
+@@ -201,15 +201,31 @@
+     }
+ 
+     private void guardReferences(boolean hasConnectorPersonLinks) {
+-        List<Map<String, Object>> refs = jdbc.queryForList("SELECT child.relname AS child, parent.relname AS parent, "
+-                + "child.relnamespace=parent.relnamespace AND "
+-                + "c.confkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=parent.oid AND attname='id')]::smallint[] AS local_id, "
+-                + "c.conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=child.oid AND attname='database_id')]::smallint[] AS database_column, "
+-                + "c.conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=child.oid AND attname='email_id')]::smallint[] AS email_column, "
+-                + "c.confdeltype IN ('a','r') AND c.confupdtype IN ('a','r') AS restrictive FROM pg_constraint c "
+-                + "JOIN pg_class child ON child.oid=c.conrelid JOIN pg_class parent ON parent.oid=c.confrelid "
+-                + "JOIN pg_namespace ns ON ns.oid=parent.relnamespace WHERE c.contype='f' AND ns.nspname=current_schema() "
+-                + "AND parent.relname IN ('databases','database_emails')");
++        List<Map<String, Object>> refs = jdbc.queryForList("""
++                SELECT child.relname AS child, parent.relname AS parent,
++                       child.relnamespace = parent.relnamespace AND c.convalidated AS same_schema,
++                       keys.pairs = layout.prefix || ARRAY['database_id=id'] AS database_column,
++                       keys.pairs = layout.prefix || ARRAY['email_id=id'] AS email_column,
++                       c.confdeltype IN ('a','r') AND c.confupdtype IN ('a','r') AS restrictive
++                FROM pg_constraint c
++                JOIN pg_class child ON child.oid = c.conrelid
++                JOIN pg_class parent ON parent.oid = c.confrelid
++                JOIN pg_namespace ns ON ns.oid = parent.relnamespace
++                CROSS JOIN LATERAL (
++                    SELECT array_agg(ca.attname::text || '=' || pa.attname::text ORDER BY k.ord) AS pairs
++                    FROM unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(child_col, parent_col, ord)
++                    JOIN pg_attribute ca ON ca.attrelid = child.oid AND ca.attnum = k.child_col
++                    JOIN pg_attribute pa ON pa.attrelid = parent.oid AND pa.attnum = k.parent_col
++                ) keys
++                CROSS JOIN LATERAL (
++                    SELECT CASE WHEN EXISTS (
++                        SELECT 1 FROM pg_attribute
++                        WHERE attrelid IN (child.oid, parent.oid) AND attname = 'office_id' AND NOT attisdropped
++                    ) THEN ARRAY['office_id=office_id'] ELSE ARRAY[]::text[] END AS prefix
++                ) layout
++                WHERE c.contype = 'f' AND ns.nspname = current_schema()
++                  AND parent.relname IN ('databases','database_emails')
++                """);
+         Set<String> connectorParents = new HashSet<>();
+         for (Map<String, Object> ref : refs) {
+             boolean databaseReference = "databases".equals(ref.get("parent")) && Boolean.TRUE.equals(ref.get("database_column"));
+@@ -220,7 +236,7 @@
+                     && Boolean.TRUE.equals(ref.get("restrictive"))
+                     && (databaseReference || ("database_emails".equals(parent) && Boolean.TRUE.equals(ref.get("email_column"))))
+                     && connectorParents.add(parent);
+-            require(Boolean.TRUE.equals(ref.get("local_id")) && (legacy || connector),
++            require(Boolean.TRUE.equals(ref.get("same_schema")) && (legacy || connector),
+                     HttpStatus.CONFLICT, "Unsupported dependent table; merge aborted: " + ref.get("child"));
+         }
+         require(!hasConnectorPersonLinks || connectorParents.size() == 2, HttpStatus.CONFLICT,
+--- a/src/main/java/com/crm/tagtog/TagtogIamClient.java
++++ b/src/main/java/com/crm/tagtog/TagtogIamClient.java
+@@ -34,6 +34,16 @@
+     public JsonNode check(String subject, String sessionId) {
+         return post("/api/sso/check", Map.of("clientId", config.clientId, "clientSecret", config.clientSecret,
+                 "subject", subject, "ssoSessionId", sessionId));
++    }
++
++    public JsonNode currentOfficeAccess(String authorization) {
++        if (authorization == null || !authorization.startsWith("Bearer ") || authorization.length() <= 7 ||
++                authorization.length() > 8192) throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "Sign in with TAGTOG");
++        JsonNode claims = post("/api/sso/introspect", Map.of("clientId", config.clientId,
++                "clientSecret", config.clientSecret, "token", authorization.substring(7)));
++        OfficeMembership.company(claims);
++        OfficeMembership.nativeRole(claims);
++        return claims;
+     }
+ 
+     public String profileSubject(String authorization) {
+@@ -146,7 +156,7 @@
+         } catch (RuntimeException ex) { throw unavailable(); }
+     }
+ 
+-    public StaffIdentity crmOfficeStaff(String authorization, String subject) {
++    public StaffIdentity crmOfficeStaff(String authorization, String subject, long office) {
+         config.requireEnabled();
+         if (authorization == null || !authorization.startsWith("Bearer ")
+                 || authorization.length() <= 7 || authorization.length() > 8192) {
+@@ -164,11 +174,13 @@
+                     || !actor.path("officeAdmin").isBoolean() || !actor.path("officeAdmin").booleanValue()
+                     || actor.path("platformAdmin").asBoolean(false) || actor.path("passwordChangeRequired").asBoolean(false)
+                     || subject.equals(actorId.asText())) throw officeStaffDenied();
+-            TagtogCompanyScope.requireIdentity(config, actor);
++            if (!actor.path("company").path("id").isIntegralNumber() || actor.path("company").path("id").asLong() != office)
++                throw officeStaffDenied();
+ 
+             // IAM independently checks the caller's current office grant when returning its roster.
+             JsonNode directory = profileGet("/api/office/staff", authorization);
+-            TagtogCompanyScope.requireIdentity(config, directory);
++            if (!directory.path("company").path("id").isIntegralNumber() || directory.path("company").path("id").asLong() != office)
++                throw officeStaffDenied();
+             if (!includesCrm(directory.path("applications"))) throw officeStaffDenied();
+             JsonNode roster = directory.path("users");
+             if (!roster.isArray()) throw unavailable();
+--- a/src/main/java/com/crm/tagtog/TagtogInstanceOwnerVerifier.java
++++ b/src/main/java/com/crm/tagtog/TagtogInstanceOwnerVerifier.java
+@@ -4,33 +4,31 @@
+ import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
+ import org.springframework.jdbc.core.JdbcTemplate;
+ import org.springframework.stereotype.Component;
+-import java.util.List;
+-import java.util.Map;
+-import java.util.UUID;
+ 
+-/** Read-only ownership proof. Provisioning must claim an isolated database before application boot. */
++/** Each authenticated callback verifies its immutable office marker inside its transaction. */
+ @Component
+ @DependsOnDatabaseInitialization
+ public class TagtogInstanceOwnerVerifier {
+-    static final String QUERY = "SELECT id, application, company_id, dataset_id FROM tagtog.instance_owner";
++    private final JdbcTemplate database;
+     private final TagtogProperties config;
+-    private final JdbcTemplate database;
+     public TagtogInstanceOwnerVerifier(TagtogProperties config, JdbcTemplate database) {
+-        this.config = config; this.database = database;
++        this.database = database;
++        this.config = config;
+     }
+     @PostConstruct public void verify() {
+-        if (!config.enabled) return;
+         config.requireEnabled();
+-        List<Map<String,Object>> rows;
+-        try { rows = database.queryForList(QUERY); }
+-        catch (RuntimeException unavailable) { throw new IllegalStateException("CRM database company ownership could not be verified"); }
+-        if (rows.size() != 1 || !valid(rows.get(0)))
+-            throw new IllegalStateException("CRM database does not belong to the configured company");
+-    }
+-    private boolean valid(Map<String,Object> row) {
+-        return row.get("id") instanceof Number id && id.longValue() == 1L
+-                && "CRM".equals(row.get("application"))
+-                && row.get("company_id") instanceof Number company && company.longValue() == config.companyId
+-                && row.get("dataset_id") instanceof UUID dataset && !dataset.equals(new UUID(0,0));
++        boolean safe = Boolean.TRUE.equals(database.queryForObject("""
++            SELECT current_user='crm_single_app' AND current_database()='crm_single'
++              AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcreaterole
++              AND NOT rolcreatedb AND tagtog.office_id() IS NULL
++              AND NOT EXISTS (SELECT FROM tagtog.instance_owner)
++              AND row_security_active('public.databases'::regclass)
++              AND row_security_active('public.session_tokens'::regclass)
++              AND row_security_active('tagtog.instance_owner'::regclass)
++              AND to_regprocedure('crm_control.bind_session(text)') IS NOT NULL
++              AND to_regprocedure('crm_control.ensure_actor(bigint,text,text,text,text,text,text)') IS NOT NULL
++            FROM pg_roles WHERE rolname=current_user
++            """, Boolean.class));
++        if (!safe) throw new IllegalStateException("CRM requires a default-deny shared office database");
+     }
+ }
+--- a/src/main/java/com/crm/tagtog/TagtogProperties.java
++++ b/src/main/java/com/crm/tagtog/TagtogProperties.java
+@@ -12,7 +12,7 @@
+     @Value("${tagtog.sso.client-id:${TAGTOG_SSO_CLIENT_ID:crm-local}}") public String clientId;
+     @Value("${tagtog.sso.client-secret:${TAGTOG_SSO_CLIENT_SECRET:}}") public String clientSecret;
+     @Value("${tagtog.sso.redirect-uri:${TAGTOG_SSO_REDIRECT_URI:http://127.0.0.1:8188/api/tagtog/callback}}") public String redirectUri;
+-    /** This process, database and file directory belong to exactly one company. */
++    /** Compatibility field for legacy single-office management routes. Never select an office from it. */
+     @Value("${tagtog.company-id:${TAGTOG_COMPANY_ID:0}}") public Long companyId = 0L;
+ 
+     @Value("${tagtog.role-management.enabled:${TAGTOG_ROLE_MANAGEMENT_ENABLED:false}}") public boolean roleManagementEnabled;
+@@ -22,7 +22,7 @@
+     void requireEnabled() {
+         if (!enabled) throw new TagtogException(404, "TAGTOG_DISABLED", "TAGTOG login is disabled");
+         if (clientSecret == null || clientSecret.length() < 32 || issuer == null || issuer.isBlank()
+-                || issuer.length() > 255 || clientId == null || clientId.isBlank() || companyId == null || companyId <= 0)
++                || issuer.length() > 255 || clientId == null || clientId.isBlank())
+             throw new TagtogException(503, "IAM_UNAVAILABLE", "Central login is not configured");
+     }
+ }
+--- a/src/main/java/com/crm/tagtog/TagtogService.java
++++ b/src/main/java/com/crm/tagtog/TagtogService.java
+@@ -27,11 +27,13 @@
+     private final TagtogIdentityRepository identities;
+     private final SessionTokenRepository sessions;
+     private final UserRepository users;
++    private final OfficeMembership offices;
+ 
+     public TagtogService(TagtogProperties config, TagtogIamClient iam, TagtogIdentityRepository identities,
+-                         SessionTokenRepository sessions, UserRepository users) {
++                         SessionTokenRepository sessions, UserRepository users, OfficeMembership offices) {
+         this.config = config; this.iam = iam; this.identities = identities;
+         this.sessions = sessions; this.users = users;
++        this.offices = offices;
+     }
+ 
+     @Transactional
+@@ -50,14 +52,15 @@
+             throw loginRequired();
+         JsonNode access = iam.check(subject, centralSession);
+         requirePermission(access, subject, "GET", "/api/auth/me");
+-        TagtogCompanyScope.requireAccess(config, issued);
+-        TagtogCompanyScope.requireAccess(config, access);
++        long office = OfficeMembership.company(access);
++        if (OfficeMembership.company(issued) != office) throw OfficeMembership.denied();
++        long provisioned = offices.provision(access);
+         var link = identities.findByIssuerAndSubject(config.issuer, subject).orElseThrow(() ->
+                 new TagtogException(409, "CRM_IDENTITY_UNMAPPED", "Ask a TAGTOG administrator to link your existing CRM account"));
+-        if (link.isManagementSuspended()) throw unavailableUser();
++        if (link.isManagementSuspended() || link.getCrmUserId() == null || link.getCrmUserId() != provisioned) throw unavailableUser();
+         AppUser user = users.findById(link.getCrmUserId()).orElseThrow(TagtogService::unavailableUser);
+         requireLocalUser(user);
+-        requireDedicatedServiceUser(user, TagtogServiceScope.parse(access, config.companyId));
++        requireDedicatedServiceUser(user, TagtogServiceScope.parse(access, office));
+         if (link.getLinkVersion() == null) throw loginRequired();
+         Instant expires = started.plusSeconds(Math.min(ttl, 43200));
+         if (!expires.isAfter(Instant.now())) throw loginRequired();
+@@ -67,14 +70,14 @@
+                 .expiresAt(LocalDateTime.ofInstant(expires, ZoneOffset.UTC)).tagtogIssuer(config.issuer)
+                 .tagtogSubject(subject).tagtogSessionId(centralSession).tagtogExpiresAt(expires)
+                 .tagtogMappingVersion(link.getLinkVersion())
+-                .tagtogCompanyId(config.companyId)
++                .tagtogCompanyId(office)
+                 .tagtogRevoked(false).build());
+         Map<String, Object> result = new LinkedHashMap<>();
+         result.put("token", token); result.put("expiresAt", expires);
+         result.put("userId", user.getId()); result.put("username", user.getUsername());
+         result.put("email", user.getEmail()); result.put("fullName", user.getFullName());
+         result.put("roles", user.getRoles()); result.put("allowedEventIds", user.getAllowedEventIds());
+-        result.put("companyId", config.companyId);
++        result.put("companyId", office);
+         return result;
+     }
+ 
+@@ -90,14 +93,17 @@
+                 || session.getTagtogExpiresAt() == null || !session.getTagtogExpiresAt().isAfter(now)
+                 || session.getExpiresAt() == null || !session.getExpiresAt().isAfter(LocalDateTime.ofInstant(now, ZoneOffset.UTC))
+                 || session.getTagtogSubject() == null || session.getTagtogSessionId() == null || session.getTagtogMappingVersion() == null
+-                || !Objects.equals(config.companyId, session.getTagtogCompanyId())) throw loginRequired();
++                || session.getTagtogCompanyId() == null || session.getTagtogCompanyId() <= 0) throw loginRequired();
+         requireLocalUser(session.getUser());
+         var link = identities.findByIssuerAndSubject(config.issuer, session.getTagtogSubject()).orElseThrow(TagtogService::loginRequired);
+         if (link.isManagementSuspended() || !Objects.equals(link.getCrmUserId(), session.getUser().getId()) || !Objects.equals(link.getLinkVersion(), session.getTagtogMappingVersion())) throw loginRequired();
+         JsonNode access = iam.check(session.getTagtogSubject(), session.getTagtogSessionId());
+         requirePermission(access, session.getTagtogSubject(), "GET", "/api/auth/me");
+-        TagtogCompanyScope.requireAccess(config, access);
+-        var scope=TagtogServiceScope.parse(access,config.companyId);requireDedicatedServiceUser(session.getUser(),scope);
++        long office = OfficeMembership.company(access);
++        if (office != session.getTagtogCompanyId()) throw OfficeMembership.denied();
++        String initialRole = OfficeMembership.nativeRole(access);
++        if ("MANAGER".equals(initialRole) && session.getUser().getRoles().contains(Role.ADMIN)) throw OfficeMembership.denied();
++        var scope=TagtogServiceScope.parse(access,office);requireDedicatedServiceUser(session.getUser(),scope);
+         return new NativeIdentity(session.getUser(),scope,access,session.getTagtogSubject());
+     }
+     @Transactional(readOnly = true)
+--- a/src/main/java/com/crm/tagtog/TagtogStaffProvisionController.java
++++ b/src/main/java/com/crm/tagtog/TagtogStaffProvisionController.java
+@@ -6,25 +6,41 @@
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.bind.annotation.*;
+ import java.util.Map;
++import java.util.List;
++import org.springframework.transaction.annotation.Transactional;
++import org.springframework.jdbc.core.JdbcTemplate;
+ 
+ @RestController
+ public class TagtogStaffProvisionController {
+     private final TagtogIamClient iam;
+     private final TagtogInstanceOwnerVerifier owner;
+     private final TagtogAccountManagementService accounts;
++    private final OfficeMembership offices;
++    private final JdbcTemplate database;
+ 
+-    public TagtogStaffProvisionController(TagtogIamClient iam, TagtogInstanceOwnerVerifier owner, TagtogAccountManagementService accounts) {
++    public TagtogStaffProvisionController(TagtogIamClient iam, TagtogInstanceOwnerVerifier owner, TagtogAccountManagementService accounts,
++                                         OfficeMembership offices, JdbcTemplate database) {
+         this.iam = iam;
+         this.owner = owner;
+         this.accounts = accounts;
++        this.offices = offices;
++        this.database = database;
+     }
+ 
+     @GetMapping("/api/tagtog/profile-readiness")
++    @Transactional
+     public ResponseEntity<TagtogAccountManagementService.ProfileReadiness> profileReadiness(
+             @RequestHeader(value="Authorization", required=false) String authorization) {
+-        String subject = iam.profileSubject(authorization);
+-        owner.verify();
+-        return ResponseEntity.ok().header("Cache-Control", "no-store").body(accounts.profileReadiness(subject));
++        var access = iam.currentOfficeAccess(authorization);
++        String subject = access.path("user").path("id").asText();
++        long company = OfficeMembership.company(access);
++        long user = offices.provision(access);
++        List<String> roles = database.queryForList("SELECT role FROM public.user_roles WHERE user_id=?", String.class, user);
++        boolean ready = !roles.isEmpty() && Boolean.TRUE.equals(database.queryForObject(
++                "SELECT NOT management_suspended AND link_version IS NOT NULL FROM public.tagtog_identity_links " +
++                "WHERE crm_user_id=? AND subject=?", Boolean.class, user, subject));
++        var result = new TagtogAccountManagementService.ProfileReadiness(subject, company, true, ready, ready && roles.contains("ADMIN"));
++        return ResponseEntity.ok().header("Cache-Control", "no-store").body(result);
+     }
+ 
+     @PostMapping("/api/tagtog/admin/links/{subject}/provision")
+@@ -52,6 +68,7 @@
+     }
+ 
+     @PostMapping("/api/tagtog/office/staff/{subject}/provision")
++    @Transactional
+     public ResponseEntity<Map<String,Object>> provisionOfficeStaff(@PathVariable String subject,
+             @RequestHeader(value="Authorization", required=false) String authorization,
+             @RequestParam Map<String,String> query, @RequestBody(required=false) JsonNode body) {
+@@ -59,10 +76,14 @@
+         if (!query.isEmpty() || (body != null && (!body.isObject() || !body.isEmpty()))) {
+             throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select only the office staff account");
+         }
+-        var identity = iam.crmOfficeStaff(authorization, subject);
+-        owner.verify();
++        var access = iam.currentOfficeAccess(authorization);
++        if (!"OWNER".equals(access.path("officeMemberRole").asText())) throw OfficeMembership.denied();
++        long office = OfficeMembership.company(access);
++        var identity = iam.crmOfficeStaff(authorization, subject, office);
++        long id = offices.provision(office, subject, identity.email(), identity.name(), "MANAGER");
++        var roles = database.queryForList("SELECT role FROM public.user_roles WHERE user_id=? ORDER BY role", String.class, id);
+         return ResponseEntity.ok().header("Cache-Control", "no-store")
+-                .body(accounts.onboard(subject, identity, null, Role.MANAGER));
++                .body(Map.of("subject", subject, "crmUserId", id, "roles", roles, "active", !roles.isEmpty()));
+     }
+ 
+     private static TagtogException invalid() {

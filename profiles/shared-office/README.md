@@ -8,10 +8,12 @@ With Python 3.10+, Git, Maven and JDK 17 installed, run from the repository root
 
 ```sh
 mvn test
-python profiles/shared-office/build.py --output target/crm-shared-office.jar
+python profiles/shared-office/build.py
 ```
 
-The second command copies native sources into a temporary build directory, applies the reviewed CRM changes, runs the profile test and produces a separate executable jar. It rejects an existing output file. The patch fails closed if a relevant native implementation changes incompatibly. For an offline Maven cache add `--offline`.
+The second command copies native sources into a temporary build directory, applies the reviewed CRM changes, runs the profile test and atomically replaces `target/crm-shared-office.jar`. Use `--output` for a separate new jar. The patch fails closed if a relevant native implementation changes incompatibly. For an offline Maven cache add `--offline`.
+
+To use Docker, configure the existing service with build context `.` and Dockerfile `profiles/shared-office/Dockerfile` once. Each update uses `git pull --ff-only` followed by `docker compose up -d --build <service>`. Build without starting a service using `docker build -f profiles/shared-office/Dockerfile -t crm-shared-office .`. Both methods use the same profile build and test. The database setup below is separate from image updates.
 
 ## Local database setup
 

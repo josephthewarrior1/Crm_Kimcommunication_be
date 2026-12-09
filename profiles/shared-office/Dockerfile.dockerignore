@@ -1,0 +1,11 @@
+**
+!pom.xml
+!src/
+!src/main/
+!src/main/**
+!profiles/
+!profiles/shared-office/
+!profiles/shared-office/build.py
+!profiles/shared-office/native.patch
+!profiles/shared-office/src/
+!profiles/shared-office/src/**

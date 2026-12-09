@@ -31,6 +31,15 @@ class DatabaseMergeServiceTest {
         Properties properties = new Properties();properties.setProperty("currentSchema","merge_test_case");ds.setConnectionProperties(properties);
         db.execute("CREATE TABLE companies(id bigint primary key,name text)");
         db.execute("CREATE TABLE databases(id bigint primary key,company_id bigint references companies(id), salutation text,first_name text,last_name text,position_level varchar(100),speciality_division text,job_title text,mobile_phone text,normalized_phone text,linkedin_url text,database_type text,source text,created_by_user_id bigint,entry_method text,is_active boolean not null default true,created_at timestamp not null default current_timestamp,updated_at timestamp not null default current_timestamp)");
+        db.execute("""
+                ALTER TABLE databases ADD COLUMN database_destination varchar(16) NOT NULL DEFAULT 'COMPANY',
+                  ADD COLUMN institution_name varchar(255), ADD COLUMN participant_category varchar(32),
+                  ADD COLUMN organization_group_name varchar(255), ADD COLUMN organization_brand_name varchar(255),
+                  ADD COLUMN organization_address text, ADD COLUMN organization_office_phone varchar(50),
+                  ADD COLUMN organization_industry varchar(100), ADD COLUMN organization_size_revenue varchar(100),
+                  ADD COLUMN organization_size_employee varchar(100), ADD COLUMN organization_branch_name varchar(255),
+                  ADD COLUMN organization_postal_code varchar(20), ADD COLUMN organization_website text
+                """);
         db.execute("CREATE TABLE database_emails(id bigserial primary key,database_id bigint not null references databases(id),email text not null,email_type text,is_primary boolean not null default false,is_verified boolean not null default false,is_corporate boolean not null default false,domain text,created_at timestamp not null default current_timestamp)");
         db.execute("CREATE UNIQUE INDEX unique_database_email_lower ON database_emails(database_id,lower(email))");
         db.execute("CREATE UNIQUE INDEX unique_personal_email_lower ON database_emails(lower(email)) WHERE lower(coalesce(email_type,''))='personal'");

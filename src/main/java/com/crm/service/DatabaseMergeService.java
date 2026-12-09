@@ -23,6 +23,7 @@ import java.util.regex.Pattern;
 public class DatabaseMergeService {
     public record MergeRequest(Long targetId, Long sourceId, Map<String, String> fieldChoices,
                                Map<String, String> emailTypes, String previewToken) {}
+    private record ConnectorPersonLink(Map<String, Object> snapshot, String emailAddress) {}
     private static final List<String> FIELDS = List.of("company_id", "salutation", "first_name", "last_name",
             "position_level", "speciality_division", "job_title", "mobile_phone", "linkedin_url", "database_type", "source",
             "institution_name", "participant_category",
@@ -55,6 +56,17 @@ public class DatabaseMergeService {
 
         jdbc.execute("SET LOCAL lock_timeout = '5s'");
         jdbc.execute("SET LOCAL statement_timeout = '20s'");
+        boolean hasConnectorPersonLinks = Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                  WHERE n.nspname=current_schema() AND c.relname='tagtog_crm_person_links' AND c.relkind='r')
+                """, Boolean.class));
+        Long connectorCompany = hasConnectorPersonLinks ? connectorCompany() : null;
+        if (connectorCompany != null) {
+            // The connector reads its person mapping before it locks a contact.
+            // Share its company lock before taking any contact locks or reviewing mappings.
+            int companyLockKey = (int) (connectorCompany ^ (connectorCompany >>> 32));
+            jdbc.execute("SELECT pg_advisory_xact_lock(18447," + companyLockKey + ")");
+        }
         // ponytail: infrequent ADMIN maintenance briefly serializes writes, including legacy writers
         // without row locks. Replace with coordinated row locks if merge throughput becomes material.
         jdbc.execute("LOCK TABLE databases, companies, database_emails, event_participants, "
@@ -65,9 +77,11 @@ public class DatabaseMergeService {
                     request.previewToken(), actor.getId(), request.targetId(), request.sourceId());
             if (!previous.isEmpty()) return decode((String) previous.get(0).get("result"));
         }
-        guardReferences();
+        guardReferences(hasConnectorPersonLinks);
         long targetId = request.targetId(), sourceId = request.sourceId();
-        List<Map<String, Object>> contacts = rows("SELECT * FROM databases WHERE id IN (?,?) ORDER BY id", targetId, sourceId);
+        // Lock the referenced rows as well as the legacy writers' tables. New connector
+        // links need FK key-share locks on these rows, so they cannot appear mid-merge.
+        List<Map<String, Object>> contacts = rows("SELECT * FROM databases WHERE id IN (?,?) ORDER BY id FOR UPDATE", targetId, sourceId);
         require(contacts.size() == 2, HttpStatus.NOT_FOUND, "Source or target contact no longer exists");
         Map<String, Object> target = contacts.stream().filter(c -> number(c.get("id")) == targetId).findFirst().orElseThrow();
         Map<String, Object> source = contacts.stream().filter(c -> number(c.get("id")) == sourceId).findFirst().orElseThrow();
@@ -79,8 +93,12 @@ public class DatabaseMergeService {
         before.put("contacts", contacts);
         List<Map<String, Object>> companies = rows("SELECT * FROM companies WHERE id IN (SELECT company_id FROM databases WHERE id IN (?,?)) ORDER BY id", targetId, sourceId);
         before.put("companies", companies);
-        List<Map<String, Object>> emails = rows("SELECT * FROM database_emails WHERE database_id IN (?,?) ORDER BY id", targetId, sourceId);
+        List<Map<String, Object>> emails = rows("SELECT * FROM database_emails WHERE database_id IN (?,?) ORDER BY id FOR UPDATE", targetId, sourceId);
         before.put("emails", emails);
+        List<ConnectorPersonLink> personLinks = hasConnectorPersonLinks
+                ? connectorPersonLinks(targetId, sourceId, destination, emails, connectorCompany) : List.of();
+        if (!personLinks.isEmpty())
+            before.put("connectorPersonLinks", personLinks.stream().map(ConnectorPersonLink::snapshot).toList());
         List<Map<String, Object>> events = rows("SELECT * FROM event_participants WHERE database_id IN (?,?) ORDER BY id", targetId, sourceId);
         before.put("events", events);
         before.put("activities", rows("SELECT * FROM event_participant_activities WHERE event_participant_id IN (SELECT id FROM event_participants WHERE database_id IN (?,?)) ORDER BY id", targetId, sourceId));
@@ -148,14 +166,22 @@ public class DatabaseMergeService {
         result.put("contact", merged); result.put("emails", plannedEmails);
         result.put("eventsPreserved", events.size()); result.put("flagsPreserved", flags.size()); result.put("removalRequestsPreserved", removals.size());
         result.put("status", "preview");
-        result.put("warnings", List.of("Target attribution/createdAt are retained; discarded values remain in the merge backup.",
+        List<String> warnings = new ArrayList<>(List.of(
+                "Target attribution/createdAt are retained; discarded values remain in the merge backup.",
                 "Email types are inherited, not guessed from domains; use emailTypes for legacy mislabelled addresses."));
+        if (!personLinks.isEmpty()) {
+            result.put("connectorPersonLinksPreserved", personLinks.size());
+            warnings.add("EMS participant links are kept. Future sync preserves the merged CRM profile and can update linked registrations.");
+        }
+        result.put("warnings", warnings);
         if (!apply) return result;
         require(token.equals(request.previewToken()), HttpStatus.CONFLICT, "Preview is stale or choices changed; preview again");
         require(conflicts.isEmpty(), HttpStatus.CONFLICT, "Resolve all field conflicts with fieldChoices, then preview again");
 
         // Delete/reinsert only the backed-up email set inside this transaction, preserving one original ID
         // per address. This avoids unique-index collisions while splitting legacy multi-address rows.
+        for (ConnectorPersonLink link : personLinks)
+            if (link.emailAddress() != null) updateConnectorPersonLink(link, "email_id=NULL");
         jdbc.update("DELETE FROM database_emails WHERE database_id IN (?,?)", targetId, sourceId);
         for (Map<String, Object> email : plannedEmails) insertEmail(email);
         for (String field : FIELDS) jdbc.update("UPDATE databases SET " + field + "=? WHERE id=?", merged.get(field), targetId);
@@ -163,6 +189,8 @@ public class DatabaseMergeService {
                 active, merged.get("normalized_phone"), targetId);
         for (String table : List.of("event_participants", "flagged_identities", "removal_requests"))
             jdbc.update("UPDATE " + table + " SET database_id=? WHERE database_id=?", targetId, sourceId);
+        if (!personLinks.isEmpty())
+            rebindConnectorPersonLinks(personLinks, targetId, rows("SELECT * FROM database_emails WHERE database_id=? ORDER BY id", targetId));
         require(jdbc.update("DELETE FROM databases WHERE id=?", sourceId) == 1, HttpStatus.CONFLICT, "Source deletion failed");
         result.put("status", "merged");
         result.put("contact", rows("SELECT * FROM databases WHERE id=?", targetId).get(0));
@@ -172,15 +200,102 @@ public class DatabaseMergeService {
         return result;
     }
 
-    private void guardReferences() {
+    private void guardReferences(boolean hasConnectorPersonLinks) {
         List<Map<String, Object>> refs = jdbc.queryForList("SELECT child.relname AS child, parent.relname AS parent, "
-                + "c.conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=child.oid AND attname='database_id')]::smallint[] AS known_column FROM pg_constraint c "
+                + "child.relnamespace=parent.relnamespace AND "
+                + "c.confkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=parent.oid AND attname='id')]::smallint[] AS local_id, "
+                + "c.conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=child.oid AND attname='database_id')]::smallint[] AS database_column, "
+                + "c.conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=child.oid AND attname='email_id')]::smallint[] AS email_column, "
+                + "c.confdeltype IN ('a','r') AND c.confupdtype IN ('a','r') AS restrictive FROM pg_constraint c "
                 + "JOIN pg_class child ON child.oid=c.conrelid JOIN pg_class parent ON parent.oid=c.confrelid "
                 + "JOIN pg_namespace ns ON ns.oid=parent.relnamespace WHERE c.contype='f' AND ns.nspname=current_schema() "
                 + "AND parent.relname IN ('databases','database_emails')");
-        for (Map<String, Object> ref : refs) require(Boolean.TRUE.equals(ref.get("known_column")) && "databases".equals(ref.get("parent"))
-                        && Set.of("database_emails", "event_participants", "flagged_identities", "removal_requests").contains(ref.get("child")),
-                HttpStatus.CONFLICT, "Unsupported dependent table; merge aborted: " + ref.get("child"));
+        Set<String> connectorParents = new HashSet<>();
+        for (Map<String, Object> ref : refs) {
+            boolean databaseReference = "databases".equals(ref.get("parent")) && Boolean.TRUE.equals(ref.get("database_column"));
+            boolean legacy = databaseReference
+                    && Set.of("database_emails", "event_participants", "flagged_identities", "removal_requests").contains(ref.get("child"));
+            String parent = text(ref.get("parent"));
+            boolean connector = hasConnectorPersonLinks && "tagtog_crm_person_links".equals(ref.get("child"))
+                    && Boolean.TRUE.equals(ref.get("restrictive"))
+                    && (databaseReference || ("database_emails".equals(parent) && Boolean.TRUE.equals(ref.get("email_column"))))
+                    && connectorParents.add(parent);
+            require(Boolean.TRUE.equals(ref.get("local_id")) && (legacy || connector),
+                    HttpStatus.CONFLICT, "Unsupported dependent table; merge aborted: " + ref.get("child"));
+        }
+        require(!hasConnectorPersonLinks || connectorParents.size() == 2, HttpStatus.CONFLICT,
+                "EMS participant link schema could not be verified for merge");
+    }
+
+    private Long connectorCompany() {
+        if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT to_regclass('tagtog.instance_owner') IS NOT NULL", Boolean.class)))
+            return null;
+        List<Long> owners = jdbc.queryForList("""
+                SELECT company_id FROM tagtog.instance_owner
+                WHERE id=1 AND application='CRM' AND company_id>0 AND dataset_id<>'00000000-0000-0000-0000-000000000000'
+                  AND (SELECT count(*) FROM tagtog.instance_owner)=1
+                """, Long.class);
+        return owners.size() == 1 ? owners.get(0) : null;
+    }
+
+    private List<ConnectorPersonLink> connectorPersonLinks(long targetId, long sourceId, DatabaseDestination destination,
+                                                          List<Map<String, Object>> emails, Long connectorCompany) {
+        List<Map<String, Object>> linked = rows("""
+                SELECT l.* FROM tagtog_crm_person_links l
+                WHERE l.database_id IN (?,?) OR l.email_id IN (SELECT id FROM database_emails WHERE database_id IN (?,?))
+                ORDER BY l.company_id,l.ems_dataset_id,l.destination,l.source_person_key FOR UPDATE OF l
+                """, targetId, sourceId, targetId, sourceId);
+        if (linked.isEmpty()) return List.of();
+
+        require(connectorCompany != null, HttpStatus.CONFLICT, "CRM company ownership could not be verified for this merge");
+
+        Map<Long, Map<String, Object>> emailsById = new HashMap<>();
+        for (Map<String, Object> email : emails) emailsById.put(number(email.get("id")), email);
+        List<ConnectorPersonLink> resolved = new ArrayList<>();
+        for (Map<String, Object> link : linked) {
+            long contactId = number(link.get("database_id"));
+            require(connectorCompany == number(link.get("company_id")) && destination.name().equals(link.get("destination"))
+                            && (contactId == targetId || contactId == sourceId),
+                    HttpStatus.CONFLICT, "An EMS participant link belongs to another company, database or contact");
+            String address = null;
+            if (link.get("email_id") != null) {
+                Map<String, Object> email = emailsById.get(number(link.get("email_id")));
+                require(email != null && contactId == number(email.get("database_id"))
+                                && destination.name().equals(email.get("database_destination")),
+                        HttpStatus.CONFLICT, "An EMS participant link references an email outside its contact and database");
+                List<String> addresses = tokens(email);
+                require(addresses.size() == 1, HttpStatus.CONFLICT,
+                        "Correct the EMS-linked email to a single address before merging");
+                address = addresses.get(0);
+            }
+            resolved.add(new ConnectorPersonLink(link, address));
+        }
+        return resolved;
+    }
+
+    private void rebindConnectorPersonLinks(List<ConnectorPersonLink> links, long targetId, List<Map<String, Object>> emails) {
+        Map<String, Long> survivingEmailIds = new HashMap<>();
+        for (Map<String, Object> email : emails) {
+            String address = text(email.get("email"));
+            require(survivingEmailIds.putIfAbsent(address, number(email.get("id"))) == null,
+                    HttpStatus.CONFLICT, "Surviving email is ambiguous after merge");
+        }
+        for (ConnectorPersonLink link : links) {
+            Long emailId = survivingEmailIds.get(link.emailAddress());
+            require(link.emailAddress() == null || emailId != null, HttpStatus.CONFLICT, "Linked email was not preserved during merge");
+            // A manual merge owns the resulting CRM fields, just like an explicitly linked contact.
+            // Keep the source identity and historical snapshots for provenance.
+            updateConnectorPersonLink(link, "database_id=?,email_id=?,managed=false", targetId, emailId);
+        }
+    }
+
+    private void updateConnectorPersonLink(ConnectorPersonLink link, String assignment, Object... values) {
+        Map<String, Object> key = link.snapshot();
+        List<Object> arguments = new ArrayList<>(Arrays.asList(values));
+        arguments.addAll(List.of(key.get("company_id"), key.get("ems_dataset_id"), key.get("destination"), key.get("source_person_key")));
+        int affected = jdbc.update("UPDATE tagtog_crm_person_links SET " + assignment
+                + " WHERE company_id=? AND ems_dataset_id=CAST(? AS uuid) AND destination=? AND source_person_key=?", arguments.toArray());
+        require(affected == 1, HttpStatus.CONFLICT, "EMS participant link changed during merge");
     }
 
     private List<Map<String, Object>> mergeEmails(List<Map<String, Object>> emails, long targetId, Map<String, String> overrides) {

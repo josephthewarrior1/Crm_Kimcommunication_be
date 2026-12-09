@@ -2,6 +2,7 @@ package com.crm.tagtog;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.crm.domain.AppUser;
+import com.crm.domain.Role;
 import com.crm.domain.SessionToken;
 import com.crm.repository.SessionTokenRepository;
 import com.crm.repository.UserRepository;
@@ -15,10 +16,12 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.*;
+import java.util.regex.Pattern;
 
 @Service
 public class TagtogService {
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Pattern EVENT_DIRECTORY_PICKER = Pattern.compile("/api/events/[^/]+/available-databases/?");
     private final TagtogProperties config;
     private final TagtogIamClient iam;
     private final TagtogIdentityRepository identities;
@@ -101,9 +104,25 @@ public class TagtogService {
     public AppUser authorize(String token, String method, String path) {
         var identity=identity(token);
         requirePermission(identity.access(),identity.subject(),method,path);
-        if(identity.scope()!=null)identity.scope().requireCrmRoute(method,path);
+        if (identity.scope() != null) {
+            identity.scope().requireCrmRoute(method, path);
+        } else {
+            requireNativeDirectoryRole(identity.user(), path);
+        }
         return identity.user();
     }
+
+    private static void requireNativeDirectoryRole(AppUser user, String path) {
+        boolean directory = path.equals("/api/companies") || path.startsWith("/api/companies/")
+                || path.equals("/api/databases") || path.startsWith("/api/databases/")
+                || EVENT_DIRECTORY_PICKER.matcher(path).matches();
+        if (!directory) return;
+        var roles = user.getRoles();
+        if (roles == null || (!roles.contains(Role.ADMIN) && !roles.contains(Role.MANAGER))) {
+            throw new TagtogException(403, "CRM_DIRECTORY_ACCESS_REQUIRED", "CRM directory access requires an administrator or PIC");
+        }
+    }
+
     private static void requireDedicatedServiceUser(AppUser user,TagtogServiceScope scope){if(scope!=null&&!Set.of(com.crm.domain.Role.MANAGER).equals(user.getRoles()))throw TagtogServiceScope.denied();}
 
     static void requirePermission(JsonNode check, String subject, String method, String path) {

@@ -38,7 +38,7 @@ public class TagtogStaffProvisionController {
             if (!body.isObject() || body.size() != 1) throw invalid();
             if (body.has("initialRole")) {
                 String role = body.path("initialRole").textValue();
-                if (!"USER".equals(role) && !"ADMIN".equals(role)) throw invalid();
+                if (!"USER".equals(role) && !"MANAGER".equals(role) && !"ADMIN".equals(role)) throw invalid();
                 initialRole = Role.valueOf(role);
             } else {
                 JsonNode existing = body.path("existingUserId");
@@ -49,6 +49,20 @@ public class TagtogStaffProvisionController {
         var identity = iam.crmStaff(authorization, subject);
         owner.verify();
         return accounts.onboard(subject, identity, selected, initialRole);
+    }
+
+    @PostMapping("/api/tagtog/office/staff/{subject}/provision")
+    public ResponseEntity<Map<String,Object>> provisionOfficeStaff(@PathVariable String subject,
+            @RequestHeader(value="Authorization", required=false) String authorization,
+            @RequestParam Map<String,String> query, @RequestBody(required=false) JsonNode body) {
+        TagtogRoleManagementService.positiveId(subject);
+        if (!query.isEmpty() || (body != null && (!body.isObject() || !body.isEmpty()))) {
+            throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select only the office staff account");
+        }
+        var identity = iam.crmOfficeStaff(authorization, subject);
+        owner.verify();
+        return ResponseEntity.ok().header("Cache-Control", "no-store")
+                .body(accounts.onboard(subject, identity, null, Role.MANAGER));
     }
 
     private static TagtogException invalid() {

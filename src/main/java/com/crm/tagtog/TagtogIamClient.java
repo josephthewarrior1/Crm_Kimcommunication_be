@@ -136,12 +136,7 @@ public class TagtogIamClient {
             if (!subject.equals(staff.path("subject").textValue()) || !enabled) {
                 throw new TagtogException(403, "CRM_STAFF_NOT_ENTITLED", "Staff member has no CRM access");
             }
-            String email = staff.path("email").asText("").strip().toLowerCase(Locale.ROOT);
-            String name = staff.path("fullName").asText("").strip();
-            if (email.length() > 255 || !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+") || name.isEmpty() || name.length() > 255) {
-                throw new TagtogException(422, "CRM_STAFF_IDENTITY_INVALID", "Check the staff name and email in TAGTOG");
-            }
-            return new StaffIdentity(actor, email, name);
+            return verifiedStaffIdentity(actor, staff);
         } catch (TagtogException ex) { throw ex;
         } catch (RestClientResponseException ex) {
             int status = ex.getStatusCode().value();
@@ -149,6 +144,86 @@ public class TagtogIamClient {
                 throw new TagtogException(status, "CRM_STAFF_NOT_ENTITLED", "TAGTOG could not verify CRM staff access");
             throw unavailable();
         } catch (RuntimeException ex) { throw unavailable(); }
+    }
+
+    public StaffIdentity crmOfficeStaff(String authorization, String subject) {
+        config.requireEnabled();
+        if (authorization == null || !authorization.startsWith("Bearer ")
+                || authorization.length() <= 7 || authorization.length() > 8192) {
+            throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "Sign in with TAGTOG");
+        }
+        try {
+            JsonNode actor = profileGet("/api/me", authorization);
+            JsonNode actorId = actor.path("id");
+            if (!actorId.isIntegralNumber() || !actorId.canConvertToLong() || actorId.longValue() <= 0
+                    || !"ACTIVE".equals(actor.path("status").textValue())) {
+                throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "An active TAGTOG session is required");
+            }
+            JsonNode actorType = actor.get("actorType");
+            if ((actorType != null && !"HUMAN".equals(actorType.textValue()))
+                    || !actor.path("officeAdmin").isBoolean() || !actor.path("officeAdmin").booleanValue()
+                    || actor.path("platformAdmin").asBoolean(false) || actor.path("passwordChangeRequired").asBoolean(false)
+                    || subject.equals(actorId.asText())) throw officeStaffDenied();
+            TagtogCompanyScope.requireIdentity(config, actor);
+
+            // IAM independently checks the caller's current office grant when returning its roster.
+            JsonNode directory = profileGet("/api/office/staff", authorization);
+            TagtogCompanyScope.requireIdentity(config, directory);
+            if (!includesCrm(directory.path("applications"))) throw officeStaffDenied();
+            JsonNode roster = directory.path("users");
+            if (!roster.isArray()) throw unavailable();
+
+            JsonNode staff = null;
+            for (JsonNode member : roster) {
+                JsonNode memberId = member.path("id");
+                if (!memberId.isIntegralNumber() || !memberId.canConvertToLong() || !subject.equals(memberId.asText())) continue;
+                if (staff != null) throw unavailable();
+                staff = member;
+            }
+            if (staff == null || !"ACTIVE".equals(staff.path("status").textValue())
+                    || !staff.path("officeAdmin").isBoolean() || staff.path("officeAdmin").booleanValue()
+                    || staff.path("platformAdmin").asBoolean(false)) throw officeStaffDenied();
+
+            JsonNode policy = staff.path("packageAccess");
+            JsonNode applications = policy.path("applications");
+            boolean allowed = switch (policy.path("mode").asText()) {
+                case "FOLLOW_PACKAGE" -> applications.isArray() && applications.isEmpty();
+                case "RESTRICTED" -> includesCrm(applications);
+                default -> false;
+            };
+            if (!allowed) throw officeStaffDenied();
+            return verifiedStaffIdentity(actorId.longValue(), staff);
+        } catch (TagtogException ex) {
+            throw ex;
+        } catch (RestClientResponseException ex) {
+            if (ex.getStatusCode().value() == 401) {
+                throw new TagtogException(401, "CENTRAL_LOGIN_REQUIRED", "Sign in again with TAGTOG");
+            }
+            if (ex.getStatusCode().value() == 403) throw officeStaffDenied();
+            throw unavailable();
+        } catch (RuntimeException ex) { throw unavailable(); }
+    }
+
+    private static boolean includesCrm(JsonNode applications) {
+        if (!applications.isArray()) return false;
+        for (JsonNode application : applications) {
+            if ("CRM".equals(application.textValue())) return true;
+        }
+        return false;
+    }
+
+    private static StaffIdentity verifiedStaffIdentity(long actor, JsonNode staff) {
+        String email = staff.path("email").asText("").strip().toLowerCase(Locale.ROOT);
+        String name = staff.path("fullName").asText("").strip();
+        if (email.length() > 255 || !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+") || name.isEmpty() || name.length() > 255) {
+            throw new TagtogException(422, "CRM_STAFF_IDENTITY_INVALID", "Check the staff name and email in TAGTOG");
+        }
+        return new StaffIdentity(actor, email, name);
+    }
+
+    private static TagtogException officeStaffDenied() {
+        return new TagtogException(403, "CRM_OFFICE_STAFF_NOT_ENTITLED",
+                "An office administrator must select an active staff member with CRM access in their office");
     }
 
     public void requireActiveIdentity(String authorization, String subject) {

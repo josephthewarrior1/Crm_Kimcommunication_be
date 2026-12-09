@@ -58,6 +58,8 @@ public class TagtogAccessFilter extends OncePerRequestFilter {
         if (("GET".equals(method) || "PUT".equals(method))
                 && path.matches("/api/tagtog/management/users/[^/]+/(account|permissions)")) return true;
         if ("POST".equals(method) && (path.equals("/api/tagtog/exchange") || path.equals("/api/auth/logout"))) return true;
+        // This exact office provisioning action authenticates a current IAM office administrator itself.
+        if ("POST".equals(method) && path.matches("/api/tagtog/office/staff/[1-9][0-9]{0,18}/provision")) return true;
         // Mapping endpoints have their own live IAM SUPER_ADMIN checks.
         if (path.startsWith("/api/tagtog/admin/")) return true;
         // Numeric tracking IDs are not a tenant-safe public capability. In SSO mode

@@ -293,8 +293,14 @@ public class UserController {
         if (role == null || role.isBlank() || "ALL".equalsIgnoreCase(role)) {
             return true;
         }
-        return user.getRoles() != null && user.getRoles().stream()
-                .anyMatch(existingRole -> existingRole.name().equalsIgnoreCase(role.trim()));
+        Set<Role> assignedRoles = user.getRoles();
+        if (assignedRoles == null) return false;
+        // A legacy account with several roles belongs to the tab for its effective CRM role.
+        return List.of(Role.ADMIN, Role.MANAGER, Role.USER).stream()
+                .filter(assignedRoles::contains)
+                .findFirst()
+                .map(effectiveRole -> effectiveRole.name().equalsIgnoreCase(role.trim()))
+                .orElse(false);
     }
 
     private String safe(String value) {

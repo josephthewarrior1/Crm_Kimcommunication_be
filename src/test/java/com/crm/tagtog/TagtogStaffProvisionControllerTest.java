@@ -43,8 +43,10 @@ class TagtogStaffProvisionControllerTest {
         var target = new TagtogIamClient.StaffIdentity(1,"person@pilot.example","Staff");
         when(iam.crmStaff("Bearer fixture","2")).thenReturn(target);
         api.provision("2","Bearer fixture",json.readTree("{\"initialRole\":\"ADMIN\"}"));
+        api.provision("2","Bearer fixture",json.readTree("{\"initialRole\":\"MANAGER\"}"));
         api.provision("2","Bearer fixture",null);
         verify(accounts).onboard("2",target,null,Role.ADMIN);
+        verify(accounts).onboard("2",target,null,Role.MANAGER);
         verify(accounts).onboard("2",target,null,Role.USER);
     }
 

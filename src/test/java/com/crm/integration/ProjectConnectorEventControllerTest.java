@@ -20,17 +20,54 @@ class ProjectConnectorEventControllerTest {
     private static final String ROUTE = "/api/integrations/tagtog/events/18/context";
     private MockMvc mvc;
     private TagtogService login;
+    private ProjectConnectorConfig config;
     private ProjectConnectorEventService service;
     private AppUser actor;
 
     @BeforeEach void setup() {
         login = mock(TagtogService.class);
+        config = mock(ProjectConnectorConfig.class);
         service = mock(ProjectConnectorEventService.class);
         actor = AppUser.builder().id(7L).roles(Set.of(Role.USER)).allowedEventIds(Set.of(18L)).build();
         when(login.authorize(any(), anyString(), anyString())).thenReturn(actor);
         when(service.context(18L, actor)).thenReturn(Map.of("companyId", 3, "eventId", 18, "linked", false));
-        mvc = MockMvcBuilders.standaloneSetup(new ProjectConnectorEventController(login, service))
+        mvc = MockMvcBuilders.standaloneSetup(new ProjectConnectorEventController(login, service, config))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
+    }
+
+    @Test void candidateRosterRequiresBothSignedRequestAndNativeSession() throws Exception {
+        String path = "/api/integrations/tagtog/events/18/sync-pics";
+        String token = "a".repeat(43);
+        var id = UUID.randomUUID();
+        when(service.syncPics(18L, actor)).thenReturn(new ProjectConnectorEventService.SyncPics(3, id, 18,
+                List.of(new ProjectConnectorEventService.Pic(37, "Dimas", "45"))));
+        var response = mvc.perform(get(path).header("Authorization", "Bearer " + token)
+                .header("X-Tagtog-Connector-Time", "100").header("X-Tagtog-Connector-Signature", "signature"))
+                .andReturn().getResponse();
+        assertEquals(200, response.getStatus());
+        assertEquals("no-store", response.getHeader("Cache-Control"));
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getContentAsString());
+        assertEquals(3, json.get("companyId").asLong());
+        assertEquals(id.toString(), json.get("datasetId").asText());
+        assertEquals(18, json.get("eventId").asLong());
+        assertEquals("45", json.at("/pics/0/iamSubject").asText());
+        assertEquals(3, json.at("/pics/0").size());
+        var ordered = inOrder(config, login, service);
+        ordered.verify(config).verify("", "100", "signature", "GET", path);
+        ordered.verify(login).authorize(token, "GET", path);
+        ordered.verify(service).syncPics(18, actor);
+    }
+
+    @Test void deniedSignatureOrForeignNativeSessionCannotEnumerateCandidates() throws Exception {
+        String path = "/api/integrations/tagtog/events/18/sync-pics";
+        doThrow(new TagtogException(403, "CONNECTOR_SIGNATURE_INVALID", "Invalid signature")).when(config)
+                .verify("", null, null, "GET", path);
+        assertEquals(403, mvc.perform(get(path)).andReturn().getResponse().getStatus());
+        verifyNoInteractions(login, service);
+        when(login.authorize(any(), anyString(), anyString())).thenThrow(new TagtogException(403, "CRM_COMPANY_MISMATCH", "Foreign office"));
+        assertEquals(403, mvc.perform(get(path).header("X-Tagtog-Connector-Time", "100")
+                .header("X-Tagtog-Connector-Signature", "signature")).andReturn().getResponse().getStatus());
+        verifyNoInteractions(service);
     }
 
     @Test void ordinaryNativeSsoCanReadWithoutAnExternalHmac() throws Exception {

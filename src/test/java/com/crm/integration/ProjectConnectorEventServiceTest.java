@@ -3,6 +3,7 @@ package com.crm.integration;
 import com.crm.domain.AppUser;
 import com.crm.domain.Role;
 import com.crm.tagtog.TagtogException;
+import com.crm.tagtog.TagtogProperties;
 import org.junit.jupiter.api.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,7 +33,7 @@ class ProjectConnectorEventServiceTest {
         jdbc = mock(JdbcTemplate.class);
         config = mock(ProjectConnectorConfig.class);
         when(config.scope()).thenReturn(scope);
-        service = new ProjectConnectorEventService(jdbc, config);
+        service = new ProjectConnectorEventService(jdbc, config, new TagtogProperties());
         actor = AppUser.builder().id(7L).roles(Set.of(Role.ADMIN)).build();
         eventExists = true;
         when(jdbc.queryForList(anyString(), any(Object[].class))).thenAnswer(call -> {
@@ -122,6 +123,23 @@ class ProjectConnectorEventServiceTest {
     @Test void foreignOwnerScopeFailsBeforeEventOrLinkRead() {
         when(config.scope()).thenThrow(new TagtogException(503, "CONNECTOR_OWNER_MISMATCH", "Owner differs"));
         assertEquals(503, assertThrows(TagtogException.class, () -> service.context(18, actor)).status);
+        assertEquals(503, assertThrows(TagtogException.class, () -> service.syncPics(18, actor)).status);
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test void assignedPicAndClientCannotEnumerateOtherAssignedIdentities() {
+        actor.setAllowedEventIds(Set.of(18L));
+        for (Role role : List.of(Role.MANAGER, Role.USER)) {
+            actor.setRoles(Set.of(role));
+            assertEquals(403, assertThrows(TagtogException.class, () -> service.syncPics(18, actor)).status);
+        }
+        assertEquals(401, assertThrows(TagtogException.class, () -> service.syncPics(18, null)).status);
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test void oldScopedConnectorDoesNotGainAdministrativeRosterAccess() {
+        config.scoped = true;
+        assertEquals(403, assertThrows(TagtogException.class, () -> service.syncPics(18, actor)).status);
         verifyNoInteractions(jdbc);
     }
 

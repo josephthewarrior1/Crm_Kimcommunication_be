@@ -77,6 +77,37 @@ SELECT count(*) FROM app_users;"""
             assert len(values)==3 and values[1:]==[str(office),"0"], values[1:]
             ids.append(int(values[0]))
         assert len(set(ids))==2
+        sql(Path(__file__).with_name("06-preserve-crm-roles.sql").read_text(encoding="utf8"))
+        staff=sql(r"""\getenv k CRM_OFFICE_BIND_KEY
+BEGIN;
+SELECT crm_control.ensure_actor(11,'urn:crm:smoke','8','qa-staff@example.test','QA staff','MANAGER',:'k') AS uid \gset
+SELECT role FROM public.user_roles WHERE user_id=:'uid';
+UPDATE public.user_roles SET role='ADMIN' WHERE user_id=:'uid';
+SELECT crm_control.is_native_admin(:'uid');
+SELECT crm_control.ensure_actor(11,'urn:crm:smoke','8','qa-staff@example.test','QA staff','MANAGER',:'k') AS uid \gset
+SELECT role FROM public.user_roles WHERE user_id=:'uid';
+DELETE FROM public.user_roles WHERE user_id=:'uid';
+SELECT crm_control.ensure_actor(11,'urn:crm:smoke','8','qa-staff@example.test','QA staff','MANAGER',:'k') AS uid \gset
+SELECT count(*) FROM public.user_roles WHERE user_id=:'uid';
+UPDATE public.tagtog_identity_links SET management_suspended=true WHERE crm_user_id=:'uid';
+COMMIT;""", user="crm_single_app").splitlines()
+        assert staff==["MANAGER","t","ADMIN","0"], staff
+        inherited=sql(r"""\getenv k CRM_OFFICE_BIND_KEY
+BEGIN;
+SELECT crm_control.ensure_actor(11,'urn:crm:smoke','10','owner-qa@example.test','Owner QA','ADMIN',:'k') AS uid \gset
+SELECT crm_control.is_native_admin(:'uid');
+SELECT role FROM public.user_roles WHERE user_id=:'uid';
+SELECT crm_control.ensure_actor(11,'urn:crm:smoke','10','owner-qa@example.test','Owner QA','MANAGER',:'k') AS uid \gset
+SELECT role FROM public.user_roles WHERE user_id=:'uid';
+COMMIT;""",user="crm_single_app").splitlines()
+        assert inherited==["f","ADMIN","MANAGER"], inherited
+        try:
+            sql(r"""\getenv k CRM_OFFICE_BIND_KEY
+SELECT crm_control.ensure_actor(11,'urn:crm:smoke','8','qa-staff@example.test','QA staff','MANAGER',:'k');""",user="crm_single_app")
+        except RuntimeError as error:
+            assert "Local identity unavailable" in str(error), "Suspended profile must remain disabled"
+        else:
+            raise AssertionError("Suspended profile was restored by SSO")
         assert sql("SELECT count(*) FROM crm_control.offices")=="2"
         print("PASS: native DDL, two same-address users, transaction-local visibility and default deny")
     finally:

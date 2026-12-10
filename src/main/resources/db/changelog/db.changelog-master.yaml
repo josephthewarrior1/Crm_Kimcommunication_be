@@ -70,3 +70,24 @@ databaseChangeLog:
       file: db/changelog/changes/changelog-crm-user-sequence.yml
   - include:
       file: db/changelog/changes/changelog-crm-native-account-lock.yml
+  - changeSet:
+      id: tagtog-crm-pms-project-import-v1
+      author: tagtog
+      changes:
+        - sqlFile:
+            dbms: postgresql
+            path: db/changelog/changes/crm-project-import.sql
+  - changeSet:
+      id: tagtog-crm-pms-project-import-add-on-v1
+      author: tagtog
+      changes:
+        - sqlFile:
+            dbms: postgresql
+            path: db/changelog/changes/crm-project-import-add-on.sql
+  - changeSet:
+      id: tagtog-crm-office-ems-source-v1
+      author: tagtog
+      changes:
+        - sqlFile:
+            dbms: postgresql
+            path: db/changelog/changes/crm-office-ems-source.sql

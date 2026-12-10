@@ -10,7 +10,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /** This service accepts server-to-server IAM responses exclusively. */
 @Component
-public final class OfficeMembership {
+public final class OfficeMembership implements NativeAdminGrant {
     private final JdbcTemplate database;
     private final String key;
     private final TagtogProperties config;
@@ -64,5 +64,15 @@ public final class OfficeMembership {
 
     static TagtogException denied() {
         return new TagtogException(403, "CRM_OFFICE_ACCESS_DENIED", "An active CRM office membership is required");
+    }
+
+    boolean explicitNativeAdmin(long userId) {
+        return Boolean.TRUE.equals(database.queryForObject("SELECT crm_control.is_native_admin(?)", Boolean.class, userId));
+    }
+
+    @Override
+    public void confirm(long userId) {
+        // The trigger records an explicit role decision even when Hibernate skipped an unchanged ADMIN row.
+        database.update("UPDATE public.user_roles SET role=role WHERE user_id=? AND role='ADMIN'", userId);
     }
 }

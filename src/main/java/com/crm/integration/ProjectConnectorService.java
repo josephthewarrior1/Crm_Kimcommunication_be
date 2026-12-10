@@ -106,6 +106,15 @@ public class ProjectConnectorService {
         if(req.crmClientCompanyId()!=null && one("SELECT id FROM public.companies WHERE id=?",req.crmClientCompanyId())==null)p.add("CLIENT_NOT_FOUND","Selected CRM customer company does not exist");
         p.eventDesired=eventFields(req.project());
         p.eventId=p.existing==null?req.targetEventId():Long.valueOf(num(p.existing,"event_id"));p.eventManaged=p.existing==null?req.targetEventId()==null:bool(p.existing,"managed");
+        if (p.existing == null) {
+            var imported = one("SELECT id FROM public.events WHERE pms_import_dataset_id=? AND pms_event_id=?",
+                    s.pmsDatasetId(), req.sourceProjectId());
+            if (imported != null && !Objects.equals(p.eventId, num(imported, "id")))
+                p.add("PROJECT_ALREADY_IMPORTED", "Choose the CRM event already imported from this PMS project.");
+            if (p.eventId != null && one("SELECT id FROM public.events WHERE id=? AND pms_import_dataset_id IS NOT NULL " +
+                    "AND (pms_import_dataset_id<>? OR pms_event_id<>?)", p.eventId, s.pmsDatasetId(), req.sourceProjectId()) != null)
+                p.add("EVENT_ALREADY_LINKED", "This CRM event was imported from a different PMS project.");
+        }
         if(p.existing!=null){
             if(!s.datasetId().equals(p.existing.get("crm_dataset_id")) || !s.emsDatasetId().equals(p.existing.get("ems_dataset_id")))p.add("DATASET_CHANGED","Project source/target datasets changed");
             if(req.targetEventId()!=null && !req.targetEventId().equals(p.eventId))p.add("EVENT_BINDING_IMMUTABLE","A linked CRM event cannot be replaced");

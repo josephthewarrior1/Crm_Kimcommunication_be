@@ -18,6 +18,8 @@ import java.util.HashSet;
 @RestController
 @RequestMapping("/api/users")
 public class UserController {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.crm.tagtog.NativeAdminGrant nativeAdminGrant;
 
     @Autowired
     private UserRepository userRepository;
@@ -39,10 +41,7 @@ public class UserController {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN users can manage accounts");
         }
         
-        List<AppUser> users = userRepository.findAll();
-        // Hide password hashes
-        users.forEach(u -> u.setPassword(null));
-        return ResponseEntity.ok(users);
+        return ResponseEntity.ok(userRepository.findAll());
     }
 
     @GetMapping("/list")
@@ -72,10 +71,6 @@ public class UserController {
         List<AppUser> items = filteredUsers.stream()
                 .skip((long) (safePage - 1) * safeSize)
                 .limit(safeSize)
-                .map(user -> {
-                    user.setPassword(null);
-                    return user;
-                })
                 .toList();
 
         return ResponseEntity.ok(Map.of(
@@ -99,13 +94,11 @@ public class UserController {
             return ResponseEntity.status(403).body("Forbidden: You can only view your own account");
         }
 
-        return userRepository.findById(id).map(user -> {
-            user.setPassword(null);
-            return ResponseEntity.ok(user);
-        }).orElse(ResponseEntity.notFound().build());
+        return ResponseEntity.of(userRepository.findById(id));
     }
 
     @PutMapping("/{id}/role")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> updateUserRole(
             @PathVariable Long id,
             @RequestParam String role,
@@ -130,7 +123,7 @@ public class UserController {
                 roles.add(targetRole);
                 user.setRoles(roles);
                 AppUser saved = userRepository.save(user);
-                saved.setPassword(null);
+                if (targetRole == Role.ADMIN && nativeAdminGrant != null) nativeAdminGrant.confirm(id);
                 return ResponseEntity.ok(saved);
             }).orElse(ResponseEntity.notFound().build());
         } catch (IllegalArgumentException e) {
@@ -160,7 +153,6 @@ public class UserController {
         return userRepository.findById(id).map(user -> {
             user.setPassword(passwordEncoder.encode(request.getPassword().trim()));
             AppUser saved = userRepository.save(user);
-            saved.setPassword(null);
             return ResponseEntity.ok(saved);
         }).orElse(ResponseEntity.notFound().build());
     }
@@ -207,7 +199,6 @@ public class UserController {
         return userRepository.findById(id).map(user -> {
             user.setAllowedEventIds(eventIds != null ? eventIds : new HashSet<>());
             AppUser saved = userRepository.save(user);
-            saved.setPassword(null);
             return ResponseEntity.ok(saved);
         }).orElse(ResponseEntity.notFound().build());
     }
@@ -256,7 +247,6 @@ public class UserController {
                 user.setEmail(cleanEmail);
             }
             AppUser saved = userRepository.save(user);
-            saved.setPassword(null);
             return ResponseEntity.ok(saved);
         }).orElse(ResponseEntity.notFound().build());
     }

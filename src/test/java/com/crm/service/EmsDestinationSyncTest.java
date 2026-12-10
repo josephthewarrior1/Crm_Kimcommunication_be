@@ -503,7 +503,7 @@ class EmsDestinationSyncTest {
         verifyNoInteractions(companies);
     }
 
-    @Test void v2RequiresAnExplicitAcceptedStatusWhileLegacyMayUseAValidVerificationTimestamp() {
+    @Test void onlyLegacyMayApproveFromAVerificationTimestamp() {
         for (EmsSource source : EmsSource.values()) {
             for (Object verification : List.of("2026-11-10T01:00:00Z", "not-a-date", false)) {
                 contacts.clear(); links.clear(); history.clear();
@@ -511,15 +511,26 @@ class EmsDestinationSyncTest {
                 Map<String,Object> incoming = new HashMap<>(row("Approval", "Example", "approval@company.example", null));
                 incoming.put("verified_at", verification);
                 incoming.put("checked_in_at", "2026-11-10T01:00:00Z");
-                doReturn(List.of(incoming)).when(service).getEventParticipants(1L, source);
-                apply(event, service.previewParticipantsForEvent(event));
+                Runnable sync;
+                if (source == EmsSource.TAGTOG) {
+                    event.setTagtogEmsDatasetId(java.util.UUID.randomUUID());
+                    var snapshot = List.of(incoming);
+                    sync = () -> {
+                        var preview = service.previewOfficeParticipants(event, snapshot);
+                        service.syncOfficeParticipants(event, snapshot, (String) preview.get("previewToken"));
+                    };
+                } else {
+                    doReturn(List.of(incoming)).when(service).getEventParticipants(1L, source);
+                    sync = () -> apply(event, service.previewParticipantsForEvent(event));
+                }
+                sync.run();
                 String expected = source == EmsSource.LEGACY && verification.equals("2026-11-10T01:00:00Z") ? "approve" : "pending";
                 assertEquals(expected, links.get(0).getEmsApprovalStatus());
                 incoming.put("status", "PENDING");
-                apply(event, service.previewParticipantsForEvent(event));
+                sync.run();
                 assertEquals("pending", links.get(0).getPreEventApprovalStatus(), "Explicit pending overrides retained dates");
                 incoming.put("status", "unexpected");
-                apply(event, service.previewParticipantsForEvent(event));
+                sync.run();
                 assertEquals("pending", links.get(0).getPreEventApprovalStatus(), "Unknown state fails closed");
             }
         }

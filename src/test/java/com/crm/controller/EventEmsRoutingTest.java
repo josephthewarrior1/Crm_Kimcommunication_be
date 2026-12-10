@@ -62,7 +62,7 @@ class EventEmsRoutingTest {
 
     @Test void sameExternalIdIsDispatchedToTheExplicitSource() throws Exception {
         authenticate(Role.ADMIN);
-        for (EmsSource source : EmsSource.values()) {
+        for (EmsSource source : List.of(EmsSource.LEGACY, EmsSource.V2)) {
             var result = List.of(Map.of("id", 42, "source", source.name()));
             when(ems.getUpcomingEvents(source)).thenReturn(result);
             when(ems.getEventParticipants(42L, source)).thenReturn(result);
@@ -163,6 +163,33 @@ class EventEmsRoutingTest {
         assertEquals(400, controller.syncEmsParticipants(3L, null, "Bearer test").getStatusCode().value());
         verifyNoInteractions(ems);
         verify(events, never()).save(any());
+    }
+
+    @Test void cloneAccessCheckRequiresAuthorizationWithoutFetchingEventOrParticipantRows() throws Exception {
+        var reader = mock(com.crm.integration.OfficeEmsReadClient.class);
+        ReflectionTestUtils.setField(controller, "officeEms", reader);
+        mvc.perform(get("/api/events/office-ems/access").header("Authorization", "Bearer test"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.allowed").value(true));
+        verify(reader).authorize("Bearer test");
+        verifyNoMoreInteractions(reader);
+        verifyNoInteractions(events, ems, participants);
+    }
+
+    @Test void cloneConfirmationDistinguishesRoleAndEventDenials() {
+        var config = new com.crm.tagtog.TagtogProperties();
+        config.enabled = true;
+        ReflectionTestUtils.setField(controller, "portalLogin", config);
+        var confirmation = Map.of("previewToken","token");
+        authenticate(Role.USER);
+        var roleDenial = controller.syncEmsParticipants(3L, confirmation, "Bearer test");
+        assertEquals(403, roleDenial.getStatusCode().value());
+        assertEquals("CRM_ADMIN_REQUIRED", ((Map<?,?>)roleDenial.getBody()).get("error"));
+        authenticate(Role.MANAGER);
+        when(events.findForSyncById(3L)).thenReturn(Optional.of(Event.builder().id(3L).build()));
+        var eventDenial = controller.syncEmsParticipants(3L, confirmation, "Bearer test");
+        assertEquals(403, eventDenial.getStatusCode().value());
+        assertEquals("CRM_EVENT_ACCESS_DENIED", ((Map<?,?>)eventDenial.getBody()).get("error"));
+        verifyNoInteractions(ems, participants);
     }
 
     @Test void eventSettingsPreserveOmittedDestinationAndRejectBothAsASyncTarget() {

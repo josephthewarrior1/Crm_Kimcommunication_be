@@ -66,7 +66,7 @@ CREATE TABLE crm_control.session_directory (
 );
 CREATE TABLE crm_control.managed_actors (
  office_id bigint NOT NULL REFERENCES crm_control.offices(id), issuer text NOT NULL, subject text NOT NULL,
- native_id bigint NOT NULL, PRIMARY KEY(office_id,issuer,subject), UNIQUE(office_id,native_id)
+ native_id bigint NOT NULL, admin_origin text CHECK(admin_origin IN ('INHERITED','EXPLICIT')), PRIMARY KEY(office_id,issuer,subject), UNIQUE(office_id,native_id)
 );
 RESET ROLE;
 INSERT INTO crm_control.offices(id,dataset_id) SELECT office_id,dataset_id FROM tagtog.instance_owner;
@@ -160,6 +160,25 @@ BEGIN
  PERFORM crm_control.ensure_office(p_office);
  RETURN crm_control.put_scope(p_office);
 END $$;
+CREATE FUNCTION crm_control.record_native_admin() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ IF TG_OP IN ('UPDATE','DELETE') AND OLD.role='ADMIN' THEN
+  UPDATE crm_control.managed_actors SET admin_origin=NULL WHERE office_id=OLD.office_id AND native_id=OLD.user_id;
+ END IF;
+ IF TG_OP IN ('UPDATE','INSERT') AND NEW.role='ADMIN' THEN
+  UPDATE crm_control.managed_actors SET admin_origin='EXPLICIT' WHERE office_id=NEW.office_id AND native_id=NEW.user_id;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER crm_record_native_admin AFTER INSERT OR UPDATE OR DELETE ON public.user_roles
+FOR EACH ROW EXECUTE FUNCTION crm_control.record_native_admin();
+CREATE FUNCTION crm_control.is_native_admin(p_user bigint) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+ SELECT EXISTS(SELECT FROM public.user_roles WHERE office_id=tagtog.office_id() AND user_id=p_user AND role='ADMIN')
+ AND NOT EXISTS(SELECT FROM crm_control.managed_actors WHERE office_id=tagtog.office_id()
+                AND native_id=p_user AND admin_origin IS DISTINCT FROM 'EXPLICIT')
+$$;
 CREATE FUNCTION crm_control.ensure_actor(p_office bigint,p_issuer text,p_subject text,p_email text,
                                          p_name text,p_role text,p_key text) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
@@ -185,20 +204,22 @@ BEGIN
   INSERT INTO public.app_users(username,email,full_name,password,created_at)
     VALUES(uname,email_value,nullif(btrim(p_name),''),'!LOCAL-IAM-ONLY!',now()) RETURNING id INTO uid;
   INSERT INTO public.tagtog_identity_links(issuer,subject,crm_user_id,updated_at) VALUES(p_issuer,p_subject,uid,now());
-  INSERT INTO crm_control.managed_actors VALUES(p_office,p_issuer,p_subject,uid);
   INSERT INTO public.user_roles(user_id,role) VALUES(uid,p_role);
+  INSERT INTO crm_control.managed_actors(office_id,issuer,subject,native_id,admin_origin)
+     VALUES(p_office,p_issuer,p_subject,uid,CASE WHEN p_role='ADMIN' THEN 'INHERITED' END);
  ELSE
   IF NOT EXISTS(SELECT FROM public.tagtog_identity_links WHERE issuer=p_issuer AND subject=p_subject
       AND crm_user_id=uid AND NOT management_suspended) THEN
     RAISE EXCEPTION 'Local identity unavailable' USING ERRCODE='42501'; END IF;
   UPDATE public.app_users SET email=email_value, full_name=nullif(btrim(p_name),'') WHERE id=uid
      AND (email,full_name) IS DISTINCT FROM (email_value,nullif(btrim(p_name),''));
-  IF (SELECT count(*) FROM public.user_roles WHERE user_id=uid)<>1
-     OR NOT EXISTS(SELECT FROM public.user_roles WHERE user_id=uid AND role=p_role) THEN
-    DELETE FROM public.user_roles WHERE user_id=uid;
-    INSERT INTO public.user_roles(user_id,role) VALUES(uid,p_role);
-    UPDATE public.tagtog_identity_links SET link_version=gen_random_uuid()::text,updated_at=now()
-       WHERE issuer=p_issuer AND subject=p_subject AND crm_user_id=uid;
+  -- A prior automatic OWNER grant expires on demotion. Explicit native grants and revocations survive.
+  IF p_role='MANAGER' AND EXISTS(SELECT FROM crm_control.managed_actors
+      WHERE office_id=p_office AND native_id=uid AND admin_origin='INHERITED') THEN
+    DELETE FROM public.user_roles WHERE user_id=uid AND role='ADMIN';
+    IF FOUND AND NOT EXISTS(SELECT FROM public.user_roles WHERE user_id=uid) THEN
+      INSERT INTO public.user_roles(user_id,role) VALUES(uid,'MANAGER');
+    END IF;
   END IF;
  END IF;
  RETURN uid;
@@ -247,6 +268,7 @@ REVOKE EXECUTE ON FUNCTION tagtog.office_id() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION tagtog.office_id() TO crm_single_app;
 GRANT EXECUTE ON FUNCTION crm_control.bind_session(text),crm_control.bind_authorized_office(bigint,text),
  crm_control.ensure_actor(bigint,text,text,text,text,text,text) TO crm_single_app;
+GRANT EXECUTE ON FUNCTION crm_control.is_native_admin(bigint) TO crm_single_app;
 GRANT EXECUTE ON FUNCTION crm_control.ensure_office(bigint) TO crm_single_onboard;
 REVOKE ALL ON FUNCTION public.crm_tagtog_lock_native_users() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.crm_tagtog_lock_native_users() TO crm_single_app;

@@ -110,6 +110,35 @@ public class EventController {
     @Autowired
     private com.crm.integration.ProjectConnectorClassificationService connectorClassification;
 
+    @Autowired private com.crm.integration.OfficeEmsReadClient officeEms;
+    @Autowired private com.crm.tagtog.TagtogProperties portalLogin;
+
+    @GetMapping("/office-ems")
+    public Object officeEmsSources(@RequestHeader("Authorization") String authorization) {
+        return officeEms.sources(officeEms.authorize(authorization));
+    }
+
+    @GetMapping("/office-ems/access")
+    public Map<String, Boolean> officeEmsAccess(@RequestHeader("Authorization") String authorization) {
+        officeEms.authorize(authorization);
+        return Map.of("allowed", true);
+    }
+
+    private void setOfficeBinding(Event requested, Event previous, String authorization) {
+        boolean wasBound = previous != null && previous.getEmsSource() == EmsSource.TAGTOG;
+        boolean willBind = requested.getEmsSource() == EmsSource.TAGTOG && requested.getEmsEventId() != null;
+        if (wasBound && willBind && Objects.equals(previous.getEmsEventId(), requested.getEmsEventId())) {
+            requested.setTagtogEmsDatasetId(previous.getTagtogEmsDatasetId());
+            return;
+        }
+        if (wasBound || willBind) {
+            var access = officeEms.authorize(authorization);
+            if (willBind && officeEms.sources(access).stream().noneMatch(row -> row.id() == requested.getEmsEventId()))
+                throw new com.crm.tagtog.TagtogException(400, "INVALID_EMS_SOURCE", "Pilih event EMS dari daftar kantor ini.");
+            requested.setTagtogEmsDatasetId(willBind ? access.office().emsDatasetId() : null);
+        }
+    }
+
     @GetMapping("/ems-upcoming")
     public ResponseEntity<?> getEmsUpcomingEvents(
             @RequestParam(defaultValue = "LEGACY") EmsSource source,
@@ -1309,7 +1338,7 @@ public class EventController {
         }
 
         String cleanName = event.getName().trim();
-        if (eventRepository.findByNameIgnoreCase(cleanName).isPresent()) {
+        if (eventRepository.existsByNameIgnoreCase(cleanName)) {
             return ResponseEntity.badRequest().body("Event name already exists");
         }
 
@@ -1318,6 +1347,7 @@ public class EventController {
         }
         ResponseEntity<?> pmsError = pmsEventIdError(null, event.getPmsEventId());
         if (pmsError != null) return pmsError;
+        setOfficeBinding(event, null, authHeader);
         event.setName(cleanName);
         return ResponseEntity.ok(eventRepository.save(event));
     }
@@ -1369,12 +1399,17 @@ public class EventController {
         ResponseEntity<?> pmsError = pmsEventIdError(existing, eventDetails.getPmsEventId());
         if (pmsError != null) return pmsError;
         EmsSource nextEmsSource = eventDetails.getEmsSource() != null ? eventDetails.getEmsSource() : existing.getEmsSource();
+        eventDetails.setEmsSource(nextEmsSource);
+        setOfficeBinding(eventDetails, existing, authHeader);
+        existing.setTagtogEmsDatasetId(eventDetails.getTagtogEmsDatasetId());
         boolean hasEmsLink = EventApprovalPolicy.isEmsManaged(existing)
                 || eventDetails.getEmsEventId() != null && eventDetails.getEmsEventId() > 0;
         boolean bindingChanged = !Objects.equals(existing.getEmsEventId(), eventDetails.getEmsEventId())
                 || (existing.getEmsSource() == null ? EmsSource.LEGACY : existing.getEmsSource())
                     != (nextEmsSource == null ? EmsSource.LEGACY : nextEmsSource);
-        if (hasEmsLink && bindingChanged) {
+        // Selecting a clone source records the source only. Participant updates require preview and confirmation.
+        boolean officeMapping = existing.getEmsSource() == EmsSource.TAGTOG || nextEmsSource == EmsSource.TAGTOG;
+        if (hasEmsLink && bindingChanged && !officeMapping) {
             List<EventParticipant> affected = eventParticipantRepository.findByEventId(id);
             for (EventParticipant participant : affected) {
                 participant.setEmsApprovalStatus(null);
@@ -1438,10 +1473,16 @@ public class EventController {
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) return ResponseEntity.status(401).body("Unauthorized");
-        if (!securityHelper.hasAnyRole(currentUser, Role.ADMIN, Role.MANAGER)) return ResponseEntity.status(403).body("Forbidden");
+        if (!securityHelper.hasAnyRole(currentUser, Role.ADMIN, Role.MANAGER)) return syncForbidden("CRM_ADMIN_REQUIRED", "Forbidden");
         Event event = eventRepository.findById(id).orElse(null);
         if (event == null) return ResponseEntity.notFound().build();
-        if (!canAccessEvent(currentUser, id)) return ResponseEntity.status(403).body("Forbidden: You don't have access to this event");
+        if (!canAccessEvent(currentUser, id)) return syncForbidden("CRM_EVENT_ACCESS_DENIED", "Forbidden: You don't have access to this event");
+        if (portalLogin != null && portalLogin.enabled) {
+            var access = officeEms.authorize(authHeader);
+            if (event.getEmsSource() != EmsSource.TAGTOG || event.getEmsEventId() == null) return officeSourceRequired();
+            return ResponseEntity.ok(emsService.previewOfficeParticipants(event,
+                    officeEms.registrations(access, event.getTagtogEmsDatasetId(), event.getEmsEventId())));
+        }
         return ResponseEntity.ok(emsService.previewParticipantsForEvent(event));
     }
 
@@ -1452,14 +1493,29 @@ public class EventController {
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) return ResponseEntity.status(401).body("Unauthorized");
-        if (!securityHelper.hasAnyRole(currentUser, Role.ADMIN, Role.MANAGER)) return ResponseEntity.status(403).body("Forbidden");
+        if (!securityHelper.hasAnyRole(currentUser, Role.ADMIN, Role.MANAGER)) return syncForbidden("CRM_ADMIN_REQUIRED", "Forbidden");
         Event event = eventRepository.findForSyncById(id).orElse(null);
         if (event == null) return ResponseEntity.notFound().build();
-        if (!canAccessEvent(currentUser, id)) return ResponseEntity.status(403).body("Forbidden: You don't have access to this event");
+        if (!canAccessEvent(currentUser, id)) return syncForbidden("CRM_EVENT_ACCESS_DENIED", "Forbidden: You don't have access to this event");
         if (request == null || request.get("previewToken") == null || request.get("previewToken").isBlank()) {
             return ResponseEntity.badRequest().body("Preview ulang dan konfirmasi tujuan sebelum sync.");
         }
+        if (portalLogin != null && portalLogin.enabled) {
+            var access = officeEms.authorize(authHeader);
+            if (event.getEmsSource() != EmsSource.TAGTOG || event.getEmsEventId() == null) return officeSourceRequired();
+            return ResponseEntity.ok(emsService.syncOfficeParticipants(event,
+                    officeEms.registrations(access, event.getTagtogEmsDatasetId(), event.getEmsEventId()), request.get("previewToken")));
+        }
         return ResponseEntity.ok(emsService.syncParticipantsForEvent(event, request.get("previewToken")));
+    }
+
+    private ResponseEntity<?> officeSourceRequired() {
+        return ResponseEntity.status(409).body("Pilih event EMS kantor ini sebelum menarik peserta.");
+    }
+
+    private ResponseEntity<?> syncForbidden(String reason, String message) {
+        return ResponseEntity.status(403).body(portalLogin != null && portalLogin.enabled
+                ? Map.of("error", reason, "message", message) : message);
     }
 
     @DeleteMapping("/{id}")

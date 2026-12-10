@@ -95,9 +95,6 @@ public class AuthController {
                 .build();
 
         AppUser savedUser = userRepository.save(user);
-        
-        // Hide password in response
-        savedUser.setPassword(null);
         return ResponseEntity.status(HttpStatus.CREATED).body(savedUser);
     }
 
@@ -174,7 +171,6 @@ public class AuthController {
 
         if (tagtogConfig != null && tagtogConfig.enabled)
             return ResponseEntity.ok().header("Cache-Control", "no-store").body(com.crm.tagtog.TagtogService.userView(currentUser));
-        currentUser.setPassword(null);
         return ResponseEntity.ok(currentUser);
     }
 

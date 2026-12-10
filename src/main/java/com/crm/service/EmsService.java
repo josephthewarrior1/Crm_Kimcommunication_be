@@ -104,6 +104,7 @@ public class EmsService {
 
     public Object getUpcomingEvents(EmsSource source) {
         requireEmsIntegrationEnabled();
+        if (source == EmsSource.TAGTOG) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Gunakan sumber EMS kantor.");
         if (source == EmsSource.V2) return emsV2Client.getEvents();
         String baseUrl = legacyBaseUrl();
         try {
@@ -135,6 +136,7 @@ public class EmsService {
 
     public Object getEventParticipants(Long emsEventId, EmsSource source) {
         requireEmsIntegrationEnabled();
+        if (source == EmsSource.TAGTOG) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Gunakan sumber EMS kantor.");
         if (source == EmsSource.V2) return emsV2Client.getEventParticipants(emsEventId);
         String baseUrl = legacyBaseUrl();
         try {
@@ -251,6 +253,18 @@ public class EmsService {
     }
 
     private SyncPlan plan(Event event) {
+        return plan(event, null);
+    }
+
+    public Map<String, Object> previewOfficeParticipants(Event event, List<Map<String, Object>> registrations) {
+        return plan(event, Objects.requireNonNull(registrations)).preview();
+    }
+
+    public Map<String, Object> syncOfficeParticipants(Event event, List<Map<String, Object>> registrations, String token) {
+        return applyPreview(event, token, plan(event, Objects.requireNonNull(registrations)));
+    }
+
+    private SyncPlan plan(Event event, List<Map<String, Object>> officeRegistrations) {
         if (event == null || event.getEmsEventId() == null || event.getEmsEventId() <= 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Hubungkan event EMS sebelum sync.");
         }
@@ -258,7 +272,10 @@ public class EmsService {
         if (destination == null || destination == DatabaseDestination.BOTH) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Pilih tujuan sync Database Perusahaan atau Database Peserta di pengaturan event.");
         }
-        Object raw = getEventParticipants(event.getEmsEventId(), event.getEmsSource());
+        if ((event.getEmsSource() == EmsSource.TAGTOG) != (officeRegistrations != null)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Pilih kembali sumber EMS untuk event ini.");
+        }
+        Object raw = officeRegistrations != null ? officeRegistrations : getEventParticipants(event.getEmsEventId(), event.getEmsSource());
         if (raw instanceof Map && ((Map) raw).get("data") instanceof List) raw = ((Map) raw).get("data");
         if (!(raw instanceof List)) throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Data peserta EMS tidak valid.");
         List<Database> contacts = databaseRepository.findAll().stream()
@@ -681,7 +698,9 @@ public class EmsService {
                 participant.getRawEmsIdentityReviewMessage(), participant.getRawEmsClientDeclineReviewRequired())).toList();
         Map<String, Long> matchedIds = new TreeMap<>();
         matches.forEach((key, contact) -> matchedIds.put(key, contact.getId()));
-        String token = fingerprint(Arrays.asList(event.getId(), event.getEmsEventId(), event.getEmsSource(), destination, raw, contactState, participantState, matchedIds, aliases, effectiveApprovals));
+        List<Object> previewState = new ArrayList<>(Arrays.asList(event.getId(), event.getEmsEventId(), event.getEmsSource(), destination, raw, contactState, participantState, matchedIds, aliases, effectiveApprovals));
+        if (event.getEmsSource() == EmsSource.TAGTOG) previewState.add(event.getTagtogEmsDatasetId());
+        String token = fingerprint(previewState);
         Map<String, Object> preview = new LinkedHashMap<>();
         preview.put("destination", destination); preview.put("totalRows", rows.size()); preview.put("newCount", created);
         preview.put("existingCount", existing); preview.put("rejectedCount", rejected);
@@ -844,7 +863,10 @@ public class EmsService {
     @Transactional
     public Map<String, Object> syncParticipantsForEvent(Event event, String previewToken) {
         requireEmsIntegrationEnabled();
-        SyncPlan current = plan(event);
+        return applyPreview(event, previewToken, plan(event));
+    }
+
+    private Map<String, Object> applyPreview(Event event, String previewToken, SyncPlan current) {
         if (previewToken == null || !Objects.equals(previewToken, current.preview().get("previewToken"))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Data atau tujuan sync berubah. Preview ulang sebelum melanjutkan.");
         }
@@ -1056,7 +1078,7 @@ public class EmsService {
         if (Set.of("accepted", "approve", "approved").contains(status)) return "approve";
         // Explicit PENDING/unknown states always win over retained verification/check-in dates.
         if (!status.isBlank() && !"null".equals(status)) return "pending";
-        if (event.getEmsSource() == EmsSource.V2) return "pending";
+        if (event.getEmsSource() == EmsSource.V2 || event.getEmsSource() == EmsSource.TAGTOG) return "pending";
         return parseEmsDateTime(item.get("verified_at"), event.getEmsSource()) != null ? "approve" : "pending";
     }
 
@@ -1296,7 +1318,7 @@ public class EmsService {
         String str = dateObj.toString().trim();
         if (str.isEmpty() || "null".equalsIgnoreCase(str)) return null;
         try {
-            if (source == EmsSource.V2) {
+            if (source == EmsSource.V2 || source == EmsSource.TAGTOG) {
                 return java.time.Instant.parse(str).atZone(java.time.ZoneId.of("Asia/Jakarta")).toLocalDateTime();
             }
             if (str.contains("T")) {

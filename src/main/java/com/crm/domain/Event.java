@@ -38,6 +38,11 @@ public class Event {
 
     private String notes;
 
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    @Setter(AccessLevel.NONE)
+    @Column(name = "pms_import_add_on", length = 100, insertable = false, updatable = false)
+    private String addOn;
+
     @Column(name = "target_participants")
     @Builder.Default
     private Integer targetParticipants = 0;
@@ -45,6 +50,10 @@ public class Event {
     // ponytail: mapping link to EMS event ID
     @Column(name = "ems_event_id")
     private Long emsEventId;
+
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    @Column(name = "tagtog_ems_dataset_id")
+    private UUID tagtogEmsDatasetId;
 
     @Column(name = "pms_event_id", unique = true)
     private Long pmsEventId;

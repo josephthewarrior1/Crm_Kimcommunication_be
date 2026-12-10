@@ -72,6 +72,27 @@ class EventTypeMembershipTest {
         ReflectionTestUtils.setField(participantsController, "auditLogService", mock(AuditLogService.class));
     }
 
+    @Test void nativeListAndDetailExposeConfirmedAddOnAndOrdinaryPutCannotChangeIt() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        String label = "Tele | VIP / Jakarta; Edition #2";
+        Event imported = Event.builder().id(1L).name("Imported").addOn(label)
+                .syncDestination(DatabaseDestination.COMPANY).build();
+        eventRecords.put(1L,imported);
+        for (String body : List.of("{\"name\":\"Edited\"}", "{\"name\":\"Edited\",\"addOn\":null}",
+                "{\"name\":\"Edited\",\"addOn\":\"From browser\"}")) {
+            var input = mapper.readValue(body, Event.class);
+            assertNull(input.getAddOn());
+            assertEquals(200, eventsController.updateEvent(1L, input, "test").getStatusCode().value());
+        }
+        var detail = mapper.valueToTree(eventsController.getEventById(1L, "test").getBody());
+        assertEquals(label, detail.path("addOn").textValue());
+        var page = mapper.valueToTree(eventsController.getEventList(null,1,12,"test").getBody());
+        assertEquals(label, page.path("items").path(0).path("addOn").textValue());
+        var column = Event.class.getDeclaredField("addOn").getAnnotation(jakarta.persistence.Column.class);
+        assertFalse(column.insertable());
+        assertFalse(column.updatable());
+    }
+
     @Test void creationRequiresOneEventClassificationEvenWithoutAnEmsMapping() {
         for (DatabaseDestination invalid : new DatabaseDestination[]{null, DatabaseDestination.BOTH}) {
             assertEquals(400, eventsController.createEvent(Event.builder().name("Invalid").syncDestination(invalid).build(), "test").getStatusCode().value());
@@ -82,6 +103,29 @@ class EventTypeMembershipTest {
             assertEquals(200, eventsController.createEvent(event, "test").getStatusCode().value());
             assertEquals(selected, event.getSyncDestination()); assertNull(event.getEmsEventId());
         }
+    }
+
+    @Test void choosingAndChangingOfficeSourcesPreservesExistingParticipantDecisions() {
+        var source = mock(com.crm.integration.OfficeEmsReadClient.class);
+        var dataset = UUID.randomUUID();
+        var access = new com.crm.integration.OfficeEmsReadClient.Access(
+                new com.crm.integration.OfficeEmsReadClient.Office(2, UUID.randomUUID(), dataset), 7);
+        when(source.authorize("test")).thenReturn(access);
+        when(source.sources(access)).thenReturn(List.of(new com.crm.integration.OfficeEmsReadClient.Source(1, "Event A"),
+                new com.crm.integration.OfficeEmsReadClient.Source(2, "Event B")));
+        ReflectionTestUtils.setField(eventsController, "officeEms", source);
+        Event event = Event.builder().id(1L).name("Admin QA").syncDestination(DatabaseDestination.PARTICIPANT).build();
+        eventRecords.put(1L, event);
+        var participant = EventParticipant.builder().id(20L).event(event).preEventApprovalStatus("approve").build();
+        links.add(participant);
+        for (long id : List.of(1L, 2L)) {
+            Event selection = Event.builder().name("Admin QA").emsSource(EmsSource.TAGTOG).emsEventId(id).build();
+            assertEquals(200, eventsController.updateEvent(1L, selection, "test").getStatusCode().value());
+            assertEquals(dataset, event.getTagtogEmsDatasetId());
+            assertEquals(id, event.getEmsEventId());
+            assertEquals("approve", participant.getPreEventApprovalStatus());
+        }
+        verify(participants,never()).saveAll(any());
     }
 
     @Test void populatedEventsAreLockedButLegacyEventsCanBeClassifiedWhenAllLinkedProfilesMatch() {

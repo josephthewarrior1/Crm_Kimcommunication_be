@@ -11,50 +11,41 @@
      private JsonNode node(Object value){if(value==null)return null;try{return json.readTree(value.toString());}catch(Exception ex){throw new IllegalStateException("Invalid saved connector snapshot");}}
 --- a/src/main/java/com/crm/integration/ProjectConnectorConfig.java
 +++ b/src/main/java/com/crm/integration/ProjectConnectorConfig.java
-@@ -37,19 +37,23 @@
+@@ -34,22 +34,25 @@
+         return scoped ? sql.replace("UPDATE public.tagtog_crm_", "UPDATE tagtog_scoped_sync.tagtog_crm_") : sql;
+     }
      boolean tagtogEnabled(){return login.enabled;}
-     public Scope scope() {
-         if (!enabled) throw new TagtogException(404,"CONNECTOR_DISABLED","Project connector is disabled");
-+        if (scoped) throw unavailable();
--        if (!login.enabled || login.companyId==null || login.companyId<=0 || secret==null || secret.length()<32)
--            throw new TagtogException(503,"CONNECTOR_UNAVAILABLE","Project connector configuration is incomplete");
--        UUID pms=uuid(pmsDataset), ems=uuid(emsDataset);
--        List<Map<String,Object>> rows=jdbc.queryForList("SELECT id,application,company_id,dataset_id FROM tagtog.instance_owner");
--        if (rows.size()!=1 || !(rows.get(0).get("id") instanceof Number id) || id.longValue()!=1
--                || !"CRM".equals(rows.get(0).get("application"))
--                || !(rows.get(0).get("company_id") instanceof Number company) || company.longValue()!=login.companyId
--                || !(rows.get(0).get("dataset_id") instanceof UUID dataset) || dataset.equals(new UUID(0,0)))
--            throw new TagtogException(503,"CONNECTOR_OWNER_MISMATCH","CRM database ownership differs");
--        if(dataset.equals(pms)||dataset.equals(ems)||pms.equals(ems))throw new TagtogException(503,"CONNECTOR_UNAVAILABLE","Connector datasets must be distinct");
--        return new Scope(login.companyId,dataset,pms,ems);
-+        if (!login.enabled) throw new TagtogException(403,"CONNECTOR_DISABLED","TAGTOG login is required");
-+        var rows=jdbc.queryForList("SELECT id,application,company_id,dataset_id,tagtog.office_id() AS bound_id FROM tagtog.instance_owner");
-+        if (rows.size()!=1) throw unavailable();
-+        var row=rows.get(0);
-+        if (!"CRM".equals(row.get("application")) || !(row.get("id") instanceof Number id) || id.longValue()!=1 ||
-+            !(row.get("company_id") instanceof Number company) || !(row.get("bound_id") instanceof Number bound) ||
-+            company.longValue()!=bound.longValue() || !(row.get("dataset_id") instanceof UUID dataset)) throw unavailable();
-+        long office=company.longValue();
-+        UUID pms=OfficeSyncRegistry.dataset(office,"pmsDatasetId"), ems=OfficeSyncRegistry.dataset(office,"emsDatasetId");
-+        if (!dataset.equals(OfficeSyncRegistry.dataset(office,"crmDatasetId")) ||
-+            dataset.equals(pms) || dataset.equals(ems) || pms.equals(ems)) throw unavailable();
-+        return new Scope(office,dataset,pms,ems);
+-    private UUID emsDataset(long office) { return uuid(emsDataset); }
+-    private String signingKey(long office) { return secret; }
++    private UUID emsDataset(long office) { return OfficeSyncRegistry.dataset(office, "emsDatasetId"); }
++    private String signingKey(long office) { return OfficeSyncRegistry.key(office, "crmSecret"); }
++    String officeSecret() { return signingKey(scope().companyId()); }
+ 
+     private ImportScope importScope() {
+         if (!enabled) throw new TagtogException(404, "CONNECTOR_DISABLED", "Project connector is disabled");
+-        if (!login.enabled || login.companyId == null || login.companyId <= 0 || secret == null || secret.length() < 32)
+-            throw new TagtogException(503, "CONNECTOR_UNAVAILABLE", "Project connector configuration is incomplete");
+-        var rows = jdbc.queryForList("SELECT id,application,company_id,dataset_id FROM tagtog.instance_owner");
++        if (scoped || !login.enabled) throw unavailable();
++        var rows = jdbc.queryForList("SELECT id,application,company_id,dataset_id,tagtog.office_id() AS bound_id FROM tagtog.instance_owner");
+         if (rows.size() != 1) throw unavailable();
+         var row = rows.get(0);
+         if (!(row.get("id") instanceof Number id) || id.longValue() != 1 || !"CRM".equals(row.get("application"))
+-                || !(row.get("company_id") instanceof Number company) || company.longValue() != login.companyId
++                || !(row.get("company_id") instanceof Number company) || !(row.get("bound_id") instanceof Number bound)
++                || bound.longValue() <= 0 || bound.longValue() != company.longValue()
+                 || !(row.get("dataset_id") instanceof UUID dataset) || dataset.equals(new UUID(0,0))) throw unavailable();
+-        UUID pms = uuid(pmsDataset);
+-        if (dataset.equals(pms)) throw unavailable();
+-        return new ImportScope(company.longValue(), dataset, pms);
++        long office = company.longValue();
++        UUID pms = OfficeSyncRegistry.dataset(office, "pmsDatasetId");
++        if (!dataset.equals(OfficeSyncRegistry.dataset(office, "crmDatasetId")) ||
++                dataset.equals(pms) || pms.equals(new UUID(0,0))) throw unavailable();
++        return new ImportScope(office, dataset, pms);
      }
-+    private static TagtogException unavailable(){return new TagtogException(503,"CONNECTOR_OWNER_MISMATCH","CRM database ownership differs");}
-+    String officeSecret(){return OfficeSyncRegistry.key(scope().companyId(),"crmSecret");}
-     public void verify(String raw, String time, String signature, String method, String uri) {
-         scope();
-         if (scoped) limit().route(method,uri);
-         if (raw==null || raw.getBytes(StandardCharsets.UTF_8).length>2_000_000)
-@@ -53,7 +56,7 @@
-         if (!("POST".equals(method) || "GET".equals(method) && raw.isEmpty())) throw denied();
-         String message=time+"\n"+method+"\n"+uri+"\n"+sha(raw);
-         try {
--            Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8),"HmacSHA256"));
-+            Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(officeSecret().getBytes(StandardCharsets.UTF_8),"HmacSHA256"));
-             if (!MessageDigest.isEqual(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)),HexFormat.of().parseHex(signature))) throw denied();
-         } catch (TagtogException ex) { throw ex; } catch (Exception ex) { throw new IllegalStateException("Connector signature verification unavailable"); }
-     }
+ 
+     public record ImportScope(long companyId, UUID datasetId, UUID pmsDatasetId) {}
 --- a/src/main/java/com/crm/service/DatabaseMergeService.java
 +++ b/src/main/java/com/crm/service/DatabaseMergeService.java
 @@ -201,15 +201,31 @@
@@ -294,7 +285,7 @@
 +        long office = OfficeMembership.company(access);
 +        if (office != session.getTagtogCompanyId()) throw OfficeMembership.denied();
 +        String initialRole = OfficeMembership.nativeRole(access);
-+        if ("MANAGER".equals(initialRole) && session.getUser().getRoles().contains(Role.ADMIN)) throw OfficeMembership.denied();
++        if ("MANAGER".equals(initialRole) && session.getUser().getRoles().contains(Role.ADMIN) && !offices.explicitNativeAdmin(session.getUser().getId())) throw OfficeMembership.denied();
 +        var scope=TagtogServiceScope.parse(access,office);requireDedicatedServiceUser(session.getUser(),scope);
          return new NativeIdentity(session.getUser(),scope,access,session.getTagtogSubject());
      }

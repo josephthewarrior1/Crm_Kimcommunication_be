@@ -8,7 +8,7 @@ import java.util.UUID;
 
 @Repository
 public interface EventRepository extends JpaRepository<Event, Long> {
-    Optional<Event> findByNameIgnoreCase(String name);
+    boolean existsByNameIgnoreCase(String name);
     Optional<Event> findByEmsEventId(Long emsEventId);
     Optional<Event> findByPmsEventId(Long pmsEventId);
 

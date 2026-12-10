@@ -24,7 +24,6 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /** Connector and merge against current migrations on a fresh, disposable local database. */
 @EnabledIfEnvironmentVariable(named = "CRM_MERGE_TEST_URL", matches = "jdbc:postgresql://(localhost|127\\.0\\.0\\.1):[0-9]+/merge_test")
@@ -67,8 +66,11 @@ class DatabaseMergeConnectorTest {
         db.execute("GRANT SELECT,UPDATE(database_id,email_id,managed) ON tagtog_crm_person_links TO merge_clone_principal");
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         merge = new DatabaseMergeService(db, json);
-        var config = mock(ProjectConnectorConfig.class);
-        when(config.scope()).thenReturn(new ProjectConnectorConfig.Scope(1, crmDataset, pmsDataset, emsDataset));
+        var config = new ProjectConnectorConfig(new com.crm.tagtog.TagtogProperties(), db) {
+            @Override public Scope scope() {
+                return new Scope(1, crmDataset, pmsDataset, emsDataset);
+            }
+        };
         connector = new ProjectConnectorService(db, json, config, mock(AuditLogService.class));
     }
 

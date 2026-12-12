@@ -107,6 +107,9 @@ public class AuditLogController {
             HttpServletRequest request,
             @RequestHeader(value = "Authorization", required = false) String authHeader
     ) {
+        // Browser activity is append-only and cannot impersonate a server-side sync.
+        if (log.getId() != null || AuditLogService.SYNC_MODULE.equalsIgnoreCase(log.getModule()))
+            return ResponseEntity.badRequest().build();
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser != null) {
             if (log.getUserId() == null) log.setUserId(currentUser.getId());

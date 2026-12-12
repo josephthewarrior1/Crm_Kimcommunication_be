@@ -32,10 +32,14 @@ public class ProjectConnectorService {
         // One company-wide transaction lock also serializes contact/email creation across different projects.
         jdbc.execute("SELECT pg_advisory_xact_lock(18447,"+(int)(scope.companyId()^(scope.companyId()>>>32))+")");
         var p=plan(request,actor,true);
-        if(!p.conflicts.isEmpty())throw conflict(p.conflicts.get(0).get("code")+": "+p.conflicts.get(0).get("message"));
+        if(!p.conflicts.isEmpty()){
+            if (p.eventCurrent != null) audit.recordSyncFailure(actor,p.eventId,AuditLogService.SyncSource.EMS);
+            throw conflict(p.conflicts.get(0).get("code")+": "+p.conflicts.get(0).get("message"));
+        }
         if(p.existing!=null && p.payloadHash.equals(p.existing.get("payload_hash"))) {
             int sourceTimeUpdates=0;
             for(var registration:p.registrations)sourceTimeUpdates+=saveSourceRegistrationTime(p,registration,registration.participantId);
+            audit.recordSync(actor,p.eventId,AuditLogService.SyncSource.EMS,0,0,request.registrations().size(),0,0);
             var result=view(p.scope,p.existing);result.put("counts",countsWithSourceTimes(0,0,0,request.registrations().size(),sourceTimeUpdates==0,sourceTimeUpdates));return result;
         }
         int created=0,updated=0,linked=0,skipped=0;
@@ -69,6 +73,8 @@ public class ProjectConnectorService {
                 jdbc.update(config.updateMapping("UPDATE public.tagtog_crm_person_links SET profile_snapshot=?::jsonb,email_id=?,email_snapshot=?::jsonb WHERE company_id=? AND ems_dataset_id=? AND source_person_key=? AND destination=?"),text(profile(person.contactId)),person.emailId,text(person.emailId==null?null:emailRow(person.emailId)),p.scope.companyId(),p.scope.emsDatasetId(),person.key,p.destination);
             }else skipped++;
         }
+        // Connector totals also count the event, contact and email rows. Isolate participants for CRM history.
+        int createdBefore=created, updatedBefore=updated, skippedBefore=skipped, linkedBefore=linked;
         int sourceTimeUpdates=0;
         for(var reg:p.registrations){
             long contactId=reg.person.contactId;
@@ -88,6 +94,8 @@ public class ProjectConnectorService {
         }
         jdbc.update(config.updateMapping("UPDATE public.tagtog_crm_project_links SET version=?,source_hash=?,payload_hash=?,event_snapshot=?::jsonb,source_snapshot=?::jsonb,destination=?,updated_at=now() WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=?"),version,request.sourceHash(),p.payloadHash,p.eventManaged?text(event(eventId)):null,text(json.valueToTree(request.project())),p.destination,p.scope.companyId(),p.scope.pmsDatasetId(),request.sourceProjectId());
         audit.recordUserAction(actor,"TAGTOG_CONNECTOR","SYNC_PROJECT",eventId,request.project().name(),"Linked PMS project "+request.sourceProjectId()+" to EMS event "+request.emsEventId()+"; version "+version+"; created="+created+", updated="+updated+", linked="+linked);
+        audit.recordSync(actor,eventId,AuditLogService.SyncSource.EMS,created-createdBefore,updated-updatedBefore,
+                skipped-skippedBefore,linked-linkedBefore,0);
         var result=view(p.scope,project(p.scope,request.sourceProjectId()));result.put("counts",countsWithSourceTimes(created,updated,linked,skipped,false,sourceTimeUpdates));return result;
     }
     private int saveSourceRegistrationTime(Plan plan,RegistrationPlan registration,Long participantId) {

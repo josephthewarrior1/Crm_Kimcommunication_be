@@ -83,7 +83,11 @@ class EmsCompanyReviewSyncTest {
                 assertEquals(before,crmOwnedLink(link),"Only EMS metadata and factual attendance may change");
                 assertTrue(link.getNotes().contains("Keep exact notes  spacing."));assertTrue(link.getNotes().contains("[PIC: Local Agent]"));
                 assertEquals(originalContact,crmOwnedContact(contact));assertEquals("Source Job",contact.getJobTitle());assertEquals(originalCompany,json.valueToTree(company));
-                assertEquals(1,apply(service.previewParticipantsForEvent(event)).get("count"));
+                var repeat = apply(service.previewParticipantsForEvent(event));
+                assertEquals(1,repeat.get("count"));
+                assertEquals(0,repeat.get("participantsCreated"));
+                assertEquals(0,repeat.get("participantsUpdated"));
+                assertEquals(1,repeat.get("participantsSkipped"));
                 assertEquals(before,crmOwnedLink(link));assertEquals(1,contacts.size());assertEquals(1,links.size());assertEquals(1,history.size());
             }
         }

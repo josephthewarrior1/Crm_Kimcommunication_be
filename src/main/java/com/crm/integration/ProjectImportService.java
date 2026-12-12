@@ -78,7 +78,10 @@ public class ProjectImportService {
         String state = hash(scope.companyId(), scope.datasetId(), req.sourceDatasetId(), req.sourceProjectId(),
                 actor.getId(), desired, req.addOn(), eventId, oldNotes, previousAddOn, event == null ? null : event.hash());
         if (apply && !"EXISTING".equals(action)) {
-            if (!state.equals(req.expectedState())) throw conflict("The preview changed. Review this project again.");
+            if (!state.equals(req.expectedState())) {
+                if (eventId != null) audit.recordSyncFailure(actor, eventId, AuditLogService.SyncSource.PMS);
+                throw conflict("The preview changed. Review this project again.");
+            }
             if (event == null) {
                 eventId = db.queryForObject("""
                         INSERT INTO public.events(name,event_type,date_start,date_end,target_participants,sync_destination,
@@ -96,6 +99,8 @@ public class ProjectImportService {
             audit.recordUserAction(actor, "TAGTOG_CONNECTOR", "IMPORT_PMS_PROJECT", eventId, req.name(),
                     action + " from PMS project " + req.sourceProjectId() + " (" + req.sourceDatasetId() + ")");
         }
+        if (apply) audit.recordSync(actor, eventId, AuditLogService.SyncSource.PMS,
+                "CREATE".equals(action) ? 1 : 0, "UPDATE".equals(action) ? 1 : 0, "EXISTING".equals(action) ? 1 : 0, 0, 0);
         return new Review(scope.companyId(), scope.datasetId(), req.sourceProjectId(), eventId, req.destination(), action, state);
     }
 

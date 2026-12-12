@@ -55,11 +55,15 @@ class ProjectImportTest {
             assertEquals("EXISTING",service.review(scope,confirmed,admin,true).action());
         }
         assertEquals(2, events.size());
+        verify(audit).recordSync(admin,1004L,AuditLogService.SyncSource.PMS,1,0,0,0,0);
+        verify(audit).recordSync(admin,1004L,AuditLogService.SyncSource.PMS,0,0,1,0,0);
         var update = service.review(scope, request(4,"Renamed",null),admin,false);
         assertEquals("UPDATE",update.action());
         assertEquals(409,assertThrows(TagtogException.class,
                 () -> service.review(scope,request(4,"Renamed","a".repeat(64)),admin,true)).status);
         assertEquals("UPDATE",service.review(scope,request(4,"Renamed",update.expectedState()),admin,true).action());
+        verify(audit).recordSyncFailure(admin,1004L, AuditLogService.SyncSource.PMS);
+        verify(audit).recordSync(admin,1004L,AuditLogService.SyncSource.PMS,0,1,0,0,0);
         verify(db).update(startsWith("UPDATE public.events"), eq("Renamed"), isNull(), isNull(), anyString(), eq("Package: Package A"), eq("Package A"), eq(1004L));
         verify(db,times(2)).queryForObject(contains("INSERT INTO public.events"),eq(Long.class),any(Object[].class));
     }

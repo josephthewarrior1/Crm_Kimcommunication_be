@@ -31,6 +31,7 @@ import com.crm.repository.GroupRepository;
 import com.crm.repository.RemovalRequestRepository;
 import com.crm.repository.UserRepository;
 import com.crm.service.AuditLogService;
+import com.crm.service.AuditLogService.SyncSource;
 import com.crm.service.SecurityHelper;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.Row;
@@ -1468,6 +1469,19 @@ public class EventController {
         return ResponseEntity.ok(eventRepository.save(event));
     }
 
+    @GetMapping("/{id}/sync-history")
+    public ResponseEntity<?> syncHistory(@PathVariable Long id,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        AppUser actor = securityHelper.getAuthenticatedUser(authHeader);
+        if (actor == null || actor.getId() == null) return ResponseEntity.status(401).build();
+        if (!securityHelper.hasAnyRole(actor, Role.ADMIN, Role.MANAGER) || !canAccessEvent(actor, id))
+            return ResponseEntity.status(403).build();
+        if (!eventRepository.existsById(id)) return ResponseEntity.notFound().build();
+        Long actorId = securityHelper.hasRole(actor, Role.ADMIN) ? null : actor.getId();
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+                .body(auditLogService.syncHistory(id, actorId));
+    }
+
     @PostMapping("/{id}/sync-ems/preview")
     public ResponseEntity<?> previewEmsParticipants(@PathVariable Long id,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
@@ -1501,10 +1515,23 @@ public class EventController {
             return ResponseEntity.badRequest().body("Preview ulang dan konfirmasi tujuan sebelum sync.");
         }
         if (portalLogin != null && portalLogin.enabled) {
-            var access = officeEms.authorize(authHeader);
-            if (event.getEmsSource() != EmsSource.TAGTOG || event.getEmsEventId() == null) return officeSourceRequired();
-            return ResponseEntity.ok(emsService.syncOfficeParticipants(event,
-                    officeEms.registrations(access, event.getTagtogEmsDatasetId(), event.getEmsEventId()), request.get("previewToken")));
+            Map<String, Object> result;
+            try {
+                var access = officeEms.authorize(authHeader);
+                if (event.getEmsSource() != EmsSource.TAGTOG || event.getEmsEventId() == null) {
+                    auditLogService.recordSyncFailure(currentUser, id, SyncSource.EMS);
+                    return officeSourceRequired();
+                }
+                result = emsService.syncOfficeParticipants(event,
+                        officeEms.registrations(access, event.getTagtogEmsDatasetId(), event.getEmsEventId()), request.get("previewToken"));
+            } catch (RuntimeException failure) {
+                auditLogService.recordSyncFailure(currentUser, id, SyncSource.EMS);
+                throw failure;
+            }
+            auditLogService.recordSync(currentUser, id, SyncSource.EMS, (int) result.get("participantsCreated"),
+                    (int) result.get("participantsUpdated"), (int) result.get("participantsSkipped"), 0,
+                    (int) result.get("rejectedCount"));
+            return ResponseEntity.ok(result);
         }
         return ResponseEntity.ok(emsService.syncParticipantsForEvent(event, request.get("previewToken")));
     }

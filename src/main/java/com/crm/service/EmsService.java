@@ -870,20 +870,33 @@ public class EmsService {
         if (previewToken == null || !Objects.equals(previewToken, current.preview().get("previewToken"))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Data atau tujuan sync berubah. Preview ulang sebelum melanjutkan.");
         }
-        int count = applyParticipants(event, current);
+        var applied = applyParticipants(event, current);
         databaseRepository.flush();
         Map<String, Object> response = new LinkedHashMap<>(current.preview());
-        response.put("count", count); response.put("message", "Sync selesai ke tujuan yang dipilih.");
+        response.put("count", applied.processed()); response.put("message", "Sync selesai ke tujuan yang dipilih.");
+        response.put("participantsCreated", applied.created());
+        response.put("participantsUpdated", applied.updated());
+        response.put("participantsSkipped", applied.processed() - applied.created() - applied.updated());
         return response;
     }
 
-    private int applyParticipants(Event event, SyncPlan plan) {
+    private record Applied(int processed, int created, int updated) {}
+
+    // Count changes to event participants, not matches against the shared contact directory.
+    private static List<?> syncedFields(EventParticipant row) {
+        return Arrays.asList(row.getAttendanceStatus(), row.getParticipantStatus(), row.getEmsApprovalStatus(),
+                row.getRawEmsIdentityReviewMessage(), row.getRawEmsClientDeclineReviewRequired(),
+                row.getPreEventApprovalStatus(), row.getEmsCompanyName(), row.getEmsCompanyReviewRequired(),
+                row.getNotes(), row.getReminderHariH(), row.getCreatedAt(), row.getRequestedAt());
+    }
+
+    private Applied applyParticipants(Event event, SyncPlan plan) {
         List list = plan.accepted();
         Map<String, Database> matchedContacts = new HashMap<>(plan.matches());
         List<EventParticipant> currentEventParticipants = new ArrayList<>(eventParticipantRepository.findByEventId(event.getId()).stream()
                 .filter(participant -> participant.getDatabase() != null
                         && DatabaseDestination.effective(participant.getDatabase().getDatabaseDestination()) == event.getSyncDestination()).toList());
-        int syncedCount = 0;
+        int syncedCount = 0, created = 0, updated = 0;
         Set<String> updatedProfiles = new HashSet<>();
         Set<Long> changedPhoneProfiles = new HashSet<>();
 
@@ -976,6 +989,7 @@ public class EmsService {
             Optional<EventParticipant> existingParticipantOpt = eventParticipantRepository.findByEventIdAndDatabaseId(event.getId(), database.getId());
             if (existingParticipantOpt.isPresent()) {
                 EventParticipant ep = existingParticipantOpt.get();
+                List<?> before = syncedFields(ep);
                 ep.setAttendanceStatus(attendanceStatus);
                 ep.setParticipantStatus(participantStatus);
                 
@@ -996,6 +1010,7 @@ public class EmsService {
                     ep.setCreatedAt(emsCreatedAt);
                     ep.setRequestedAt(emsCreatedAt);
                 }
+                if (!before.equals(syncedFields(ep))) updated++;
                 eventParticipantRepository.save(ep);
 
                 if (eventParticipantActivityRepository.findByEventParticipantIdOrderByCreatedAtDesc(ep.getId()).isEmpty()) {
@@ -1029,6 +1044,7 @@ public class EmsService {
                         .build();
                 EventParticipant epSaved = eventParticipantRepository.save(ep);
                 currentEventParticipants.add(epSaved);
+                created++;
 
                 EventParticipantActivity initAct = EventParticipantActivity.builder()
                         .eventParticipant(epSaved)
@@ -1058,7 +1074,7 @@ public class EmsService {
                 eventParticipantRepository.save(participant);
             }
         });
-        return syncedCount;
+        return new Applied(syncedCount, created, updated);
     }
 
     private boolean companyReviewRequired(DatabaseDestination destination, String crmCompanyName, String emsCompanyName) {

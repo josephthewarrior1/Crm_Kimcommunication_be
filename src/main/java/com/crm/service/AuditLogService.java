@@ -9,6 +9,8 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -40,7 +42,8 @@ public class AuditLogService {
     }
 
     private Specification<AuditLog> buildSpec(String username, String module, String actionType, String search, String startDate, String endDate) {
-        Specification<AuditLog> spec = Specification.where(null);
+        // Event-scoped sync summaries must always pass the current event permission check.
+        Specification<AuditLog> spec = (root, query, cb) -> cb.notEqual(root.get("module"), SYNC_MODULE);
 
         if (username != null && !username.trim().isEmpty() && !username.equalsIgnoreCase("ALL")) {
             spec = spec.and((root, query, cb) -> cb.equal(cb.lower(root.get("username")), username.trim().toLowerCase()));
@@ -103,6 +106,47 @@ public class AuditLogService {
             log.setCreatedAt(Instant.now());
         }
         return auditLogRepository.save(log);
+    }
+
+    public static final String SYNC_MODULE = "TAGTOG_SYNC";
+    public enum SyncSource { PMS, EMS }
+    public record SyncEntry(Instant time, String actor, String source, boolean failed, String summary) {}
+
+    public List<SyncEntry> syncHistory(long eventId, Long actorId) {
+        // The active office is bound by the authenticated datasource (RLS in shared mode).
+        Specification<AuditLog> scope = (root, query, cb) -> cb.and(
+                cb.equal(root.get("module"), SYNC_MODULE), cb.equal(root.get("targetId"), eventId),
+                actorId == null ? cb.conjunction() : cb.equal(root.get("userId"), actorId));
+        return auditLogRepository.findAll(scope, PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "createdAt", "id")))
+                .stream().map(log -> new SyncEntry(log.getCreatedAt(), log.getUsername(),
+                        log.getActionType().startsWith("PMS") ? "PMS" : "EMS",
+                        log.getActionType().endsWith("_FAILED"), log.getDescription())).toList();
+    }
+
+    // Same transaction as the participant/event writes. A rollback must not leave a success entry.
+    public void recordSync(AppUser actor, Long eventId, SyncSource source, int created, int updated,
+                           int skipped, int linked, int rejected) {
+        String summary = (source == SyncSource.PMS ? "Event" : "Peserta event") + " · "
+                + created + " baru · " + updated + " diperbarui · " + skipped + " dilewati"
+                + (linked > 0 ? " · " + linked + " ditautkan" : "")
+                + (rejected > 0 ? " · " + rejected + " registrasi ditolak" : "");
+        syncEntry(actor, eventId, source.name(), summary);
+    }
+
+    // Keep a rejected confirmation after the enclosing sync transaction rolls back.
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordSyncFailure(AppUser actor, Long eventId, SyncSource source) {
+        syncEntry(actor, eventId, source.name() + "_FAILED",
+                "Sync gagal. Periksa akses dan muat ulang pratinjau sebelum mencoba lagi.");
+    }
+
+    private void syncEntry(AppUser actor, Long eventId, String action, String summary) {
+        String name = actor.getFullName();
+        if (name == null || name.isBlank() || name.contains("@")) name = actor.getUsername();
+        if (name == null || name.isBlank() || name.contains("@")) name = "Staf CRM";
+        if (name.codePointCount(0, name.length()) > 100) name = name.substring(0, name.offsetByCodePoints(0, 100));
+        recordLog(AuditLog.builder().userId(actor.getId()).username(name).module(SYNC_MODULE)
+                .actionType(action).targetId(eventId).description(summary).build());
     }
 
     public AuditLog recordUserAction(

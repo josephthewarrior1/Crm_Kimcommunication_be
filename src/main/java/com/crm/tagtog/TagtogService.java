@@ -45,7 +45,7 @@ public class TagtogService {
         String subject = issued.path("user").path("id").asText();
         requireSubject(subject);
         String centralSession = issued.path("ssoSessionId").asText();
-        long ttl = issued.path("expiresIn").asLong(0);
+        long ttl = issued.path("sessionExpiresIn").asLong(issued.path("expiresIn").asLong(0));
         if (!centralSession.matches("[A-Za-z0-9_-]{43}") || ttl <= 0)
             throw loginRequired();
         JsonNode access = iam.check(subject, centralSession);
@@ -59,7 +59,7 @@ public class TagtogService {
         requireLocalUser(user);
         requireDedicatedServiceUser(user, TagtogServiceScope.parse(access, config.companyId));
         if (link.getLinkVersion() == null) throw loginRequired();
-        Instant expires = started.plusSeconds(Math.min(ttl, 43200));
+        Instant expires = started.plusSeconds(Math.min(ttl, java.time.Duration.ofDays(180).toSeconds()));
         if (!expires.isAfter(Instant.now())) throw loginRequired();
         byte[] random = new byte[32]; RANDOM.nextBytes(random);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(random);

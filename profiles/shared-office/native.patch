@@ -250,7 +250,7 @@
 -        requireDedicatedServiceUser(user, TagtogServiceScope.parse(access, config.companyId));
 +        requireDedicatedServiceUser(user, TagtogServiceScope.parse(access, office));
          if (link.getLinkVersion() == null) throw loginRequired();
-         Instant expires = started.plusSeconds(Math.min(ttl, 43200));
+         Instant expires = started.plusSeconds(Math.min(ttl, java.time.Duration.ofDays(180).toSeconds()));
          if (!expires.isAfter(Instant.now())) throw loginRequired();
 @@ -67,14 +70,14 @@
                  .expiresAt(LocalDateTime.ofInstant(expires, ZoneOffset.UTC)).tagtogIssuer(config.issuer)

@@ -4,6 +4,7 @@ import com.crm.domain.Company;
 import com.crm.domain.Group;
 import com.crm.domain.Role;
 import com.crm.domain.AppUser;
+import com.crm.repository.CompanyListRow;
 import com.crm.repository.CompanyRepository;
 import com.crm.repository.GroupRepository;
 import com.crm.repository.DatabaseRepository;
@@ -61,31 +62,30 @@ public class CompanyController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        Map<Long, Long> contactCounts = databaseRepository.findAll().stream()
-                .filter(database -> Boolean.TRUE.equals(database.getIsActive()))
-                .filter(database -> database.getCompany() != null && database.getCompany().getId() != null)
-                .collect(Collectors.groupingBy(database -> database.getCompany().getId(), Collectors.counting()));
-
-        Comparator<Company> comparator = getCompanyComparator(sortBy, contactCounts);
+        Comparator<CompanyListRow> comparator = getCompanyComparator(sortBy);
         if ("desc".equalsIgnoreCase(sortOrder)) {
             comparator = comparator.reversed();
         }
 
-        List<Map<String, Object>> filtered = companyRepository.findAll().stream()
+        List<CompanyListRow> filtered = companyRepository.findCompanyListRows().stream()
                 .filter(company -> matchesCompanySearch(company, search))
-                .filter(company -> groupId == null || (company.getGroup() != null && groupId.equals(company.getGroup().getId())))
-                .filter(company -> matchesText(company.getIndustry(), industry))
-                .sorted(comparator.thenComparing(Company::getId))
-                .map(company -> companyRow(company, contactCounts.getOrDefault(company.getId(), 0L)))
+                .filter(company -> groupId == null || groupId.equals(company.groupId()))
+                .filter(company -> matchesText(company.industry(), industry))
+                .sorted(comparator.thenComparing(CompanyListRow::id))
                 .toList();
 
         int safePage = page == null || page < 1 ? 1 : page;
         int safeSize = size == null || size < 1 ? 10 : Math.min(size, 100);
-        int from = Math.min((safePage - 1) * safeSize, filtered.size());
+        int from = (int) Math.min((long) (safePage - 1) * safeSize, filtered.size());
         int to = Math.min(from + safeSize, filtered.size());
+        var selected = filtered.subList(from, to);
+        Map<Long, Company> details = selected.isEmpty() ? Map.of() : companyRepository
+                .findWithGroupByIdIn(selected.stream().map(CompanyListRow::id).toList()).stream()
+                .collect(Collectors.toMap(Company::getId, company -> company));
 
         return ResponseEntity.ok(Map.of(
-                "items", filtered.subList(from, to),
+                "items", selected.stream().filter(row -> details.containsKey(row.id()))
+                        .map(row -> companyRow(details.get(row.id()), row.contactCount())).toList(),
                 "page", safePage,
                 "size", safeSize,
                 "total", filtered.size(),
@@ -100,15 +100,12 @@ public class CompanyController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Company> companies = companyRepository.findAll();
         return ResponseEntity.ok(Map.of(
                 "groups", groupRepository.findAll().stream()
                         .map(group -> Map.of("id", group.getId(), "name", group.getName()))
                         .toList(),
-                "industries", companies.stream()
-                        .map(Company::getIndustry)
-                        .filter(value -> value != null && !value.isBlank())
-                        .distinct()
+                "industries", companyRepository.findDistinctIndustries().stream()
+                        .filter(value -> !value.isBlank())
                         .sorted(String::compareToIgnoreCase)
                         .toList()
         ));
@@ -238,28 +235,28 @@ public class CompanyController {
         return ResponseEntity.notFound().build();
     }
 
-    private boolean matchesCompanySearch(Company company, String search) {
+    private boolean matchesCompanySearch(CompanyListRow company, String search) {
         if (search == null || search.isBlank()) return true;
         String query = search.trim().toLowerCase(Locale.ROOT);
-        return safe(company.getName()).toLowerCase(Locale.ROOT).contains(query)
-                || safe(company.getBrandName()).toLowerCase(Locale.ROOT).contains(query)
-                || safe(company.getCity()).toLowerCase(Locale.ROOT).contains(query)
-                || (company.getGroup() != null && safe(company.getGroup().getName()).toLowerCase(Locale.ROOT).contains(query));
+        return safe(company.name()).toLowerCase(Locale.ROOT).contains(query)
+                || safe(company.brandName()).toLowerCase(Locale.ROOT).contains(query)
+                || safe(company.city()).toLowerCase(Locale.ROOT).contains(query)
+                || safe(company.groupName()).toLowerCase(Locale.ROOT).contains(query);
     }
 
     private boolean matchesText(String value, String expected) {
         return expected == null || expected.isBlank() || safe(value).equalsIgnoreCase(expected.trim());
     }
 
-    private Comparator<Company> getCompanyComparator(String sortBy, Map<Long, Long> contactCounts) {
+    private Comparator<CompanyListRow> getCompanyComparator(String sortBy) {
         return switch (safe(sortBy).toLowerCase(Locale.ROOT)) {
-            case "name" -> Comparator.comparing(company -> safe(company.getName()).toLowerCase(Locale.ROOT));
-            case "brand" -> Comparator.comparing(company -> safe(company.getBrandName()).toLowerCase(Locale.ROOT));
-            case "group" -> Comparator.comparing(company -> company.getGroup() != null ? safe(company.getGroup().getName()).toLowerCase(Locale.ROOT) : "");
-            case "industry" -> Comparator.comparing(company -> safe(company.getIndustry()).toLowerCase(Locale.ROOT));
-            case "city" -> Comparator.comparing(company -> safe(company.getCity()).toLowerCase(Locale.ROOT));
-            case "contacts" -> Comparator.comparing(company -> contactCounts.getOrDefault(company.getId(), 0L));
-            default -> Comparator.comparing(Company::getId);
+            case "name" -> Comparator.comparing(company -> safe(company.name()).toLowerCase(Locale.ROOT));
+            case "brand" -> Comparator.comparing(company -> safe(company.brandName()).toLowerCase(Locale.ROOT));
+            case "group" -> Comparator.comparing(company -> safe(company.groupName()).toLowerCase(Locale.ROOT));
+            case "industry" -> Comparator.comparing(company -> safe(company.industry()).toLowerCase(Locale.ROOT));
+            case "city" -> Comparator.comparing(company -> safe(company.city()).toLowerCase(Locale.ROOT));
+            case "contacts" -> Comparator.comparingLong(CompanyListRow::contactCount);
+            default -> Comparator.comparing(CompanyListRow::id);
         };
     }
 

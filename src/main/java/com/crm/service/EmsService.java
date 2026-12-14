@@ -280,6 +280,7 @@ public class EmsService {
         if (!(raw instanceof List)) throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Data peserta EMS tidak valid.");
         List<Database> contacts = databaseRepository.findAll().stream()
                 .filter(contact -> DatabaseDestination.effective(contact.getDatabaseDestination()) == destination).toList();
+        EmsContactIndex contactIndex = new EmsContactIndex(contacts);
         List<EventParticipant> participants = eventParticipantRepository.findByEventId(event.getId()).stream()
                 .filter(participant -> participant.getDatabase() != null
                         && DatabaseDestination.effective(participant.getDatabase().getDatabaseDestination()) == destination).toList();
@@ -352,11 +353,9 @@ public class EmsService {
                 Set<String> numbers = ContactPhone.normalizedNumbers(registration.phone());
                 List<Database> contactOwners = new ArrayList<>();
                 List<Database> conflictingOwners = new ArrayList<>();
-                for (Database contact : contacts) {
-                    boolean sameEmail = !email.isBlank() && contact.getEmails() != null && contact.getEmails().stream().filter(Objects::nonNull)
-                            .anyMatch(address -> email.equals(safe(address.getEmail()).trim().toLowerCase(Locale.ROOT)));
-                    Set<String> storedNumbers = ContactPhone.normalizedNumbers(contact.getMobilePhone());
-                    storedNumbers.addAll(ContactPhone.normalizedNumbers(contact.getNormalizedPhone()));
+                for (Database contact : contactIndex.candidates(email, numbers)) {
+                    boolean sameEmail = sameRegistrationEmail(contact, email);
+                    Set<String> storedNumbers = EmsContactIndex.storedNumbers(contact);
                     boolean samePhone = numbers.stream().anyMatch(storedNumbers::contains);
                     if (!sameEmail && !samePhone) continue;
                     contactOwners.add(contact);
@@ -445,7 +444,7 @@ public class EmsService {
             if (problem.isEmpty() && match != null && Boolean.FALSE.equals(match.getIsActive())) problem = "Kontak nonaktif; tinjau sebelum sync.";
             Database selectedOwner = match;
             if (problem.isEmpty() && !email.isBlank() && (match == null || !sameRegistrationEmail(match, email))
-                    && contacts.stream().anyMatch(contact -> (selectedOwner == null || !Objects.equals(contact.getId(), selectedOwner.getId()))
+                    && contactIndex.emailOwnersIgnoringCase(email).stream().anyMatch(contact -> (selectedOwner == null || !Objects.equals(contact.getId(), selectedOwner.getId()))
                         && hasPersonalRegistrationEmail(contact, email))) {
                 problem = "Email pribadi sudah dimiliki profil lain. Periksa identitas pemilik email sebelum sync.";
             }
@@ -487,8 +486,7 @@ public class EmsService {
                 Database retained = match != null ? match : knownMatch;
                 if (retained != null) addCrmApprovalPreview(previewRow, retained, participants);
                 if (retained != null && (sharedCompanyEmail || plannedSharedPhones.containsKey(canonicalKey))) {
-                    Set<String> storedNumbers = ContactPhone.normalizedNumbers(retained.getMobilePhone());
-                    storedNumbers.addAll(ContactPhone.normalizedNumbers(retained.getNormalizedPhone()));
+                    Set<String> storedNumbers = EmsContactIndex.storedNumbers(retained);
                     if (sharedCompanyEmail && (identityName(safe(retained.getFirstName()) + " " + safe(retained.getLastName())).isBlank()
                             || Collections.disjoint(storedNumbers, ContactPhone.normalizedNumbers(registration.phone())))
                             || plannedSharedPhones.containsKey(canonicalKey) && Collections.disjoint(storedNumbers, plannedSharedPhones.get(canonicalKey))) {
@@ -508,10 +506,9 @@ public class EmsService {
                 if (destination == DatabaseDestination.COMPANY && retained != null) {
                     // Retained phones still belong to this profile even if EMS later changes its phone.
                     Set<String> relatedPhones = ContactPhone.normalizedNumbers(registration.phone());
-                    relatedPhones.addAll(ContactPhone.normalizedNumbers(retained.getMobilePhone()));
-                    relatedPhones.addAll(ContactPhone.normalizedNumbers(retained.getNormalizedPhone()));
-                    List<Database> relatedAliases = contacts.stream().filter(contact -> !Objects.equals(contact.getId(), retained.getId())
-                            && sameRegistrationPhone(contact, relatedPhones)).toList();
+                    relatedPhones.addAll(EmsContactIndex.storedNumbers(retained));
+                    List<Database> relatedAliases = contactIndex.candidates("", relatedPhones).stream()
+                            .filter(contact -> !Objects.equals(contact.getId(), retained.getId())).toList();
                     if (!relatedAliases.isEmpty()) {
                         Set<Long> aliasIds = relatedAliases.stream().map(Database::getId).collect(java.util.stream.Collectors.toSet());
                         boolean clientDecline = participants.stream().anyMatch(participant -> aliasIds.contains(participant.getDatabase().getId())
@@ -720,8 +717,7 @@ public class EmsService {
             emailProfiles.computeIfAbsent(source.email(), ignored -> new HashSet<>()).add(owner == null ? "new:" + key : "stored:" + owner.getId());
         }
         emailProfiles.forEach((address, profiles) -> {
-            if (profiles.size() > 1 || contacts.stream().anyMatch(contact -> contact.getEmails() != null && contact.getEmails().stream()
-                    .anyMatch(stored -> address.equalsIgnoreCase(safe(stored.getEmail())) && "company".equalsIgnoreCase(stored.getEmailType())))) sharedEmails.add(address);
+            if (profiles.size() > 1 || contactIndex.hasCompanyAddress(address)) sharedEmails.add(address);
         });
         // Create a new profile from its Accepted registration before adding Pending duplicate email aliases.
         accepted.sort(Comparator.comparingInt(item -> {
@@ -1250,9 +1246,7 @@ public class EmsService {
     }
 
     private boolean sameRegistrationPhone(Database contact, Set<String> numbers) {
-        Set<String> stored = ContactPhone.normalizedNumbers(contact.getMobilePhone());
-        stored.addAll(ContactPhone.normalizedNumbers(contact.getNormalizedPhone()));
-        return !Collections.disjoint(stored, numbers);
+        return !Collections.disjoint(EmsContactIndex.storedNumbers(contact), numbers);
     }
 
     private boolean repeatedWholeName(String incoming, String stored) {

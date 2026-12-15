@@ -53,8 +53,12 @@ final class EmsContactIndex {
     }
 
     static Set<String> storedNumbers(Database contact) {
-        Set<String> stored = ContactPhone.normalizedNumbers(contact.getMobilePhone());
-        stored.addAll(ContactPhone.normalizedNumbers(contact.getNormalizedPhone()));
+        return storedNumbers(contact.getMobilePhone(), contact.getNormalizedPhone());
+    }
+
+    static Set<String> storedNumbers(String mobile, String normalized) {
+        Set<String> stored = ContactPhone.normalizedNumbers(mobile);
+        stored.addAll(ContactPhone.normalizedNumbers(normalized));
         return stored;
     }
 }

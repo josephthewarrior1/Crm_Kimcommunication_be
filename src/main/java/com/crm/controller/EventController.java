@@ -26,6 +26,7 @@ import com.crm.repository.DatabaseEmailRepository;
 import com.crm.repository.DatabaseRepository;
 import com.crm.repository.EventRepository;
 import com.crm.repository.EventParticipantRepository;
+import com.crm.repository.EventParticipantRepository.EventCounts;
 import com.crm.repository.FlaggedIdentityRepository;
 import com.crm.repository.GroupRepository;
 import com.crm.repository.RemovalRequestRepository;
@@ -201,17 +202,13 @@ public class EventController {
                 .skip((long) (safePage - 1) * safeSize)
                 .limit(safeSize)
                 .toList();
-        Map<Long, List<EventParticipant>> participantsByEventId = items.isEmpty() ? Map.of()
-                : eventParticipantRepository.findByEventIdIn(items.stream().map(Event::getId).toList()).stream()
-                        .collect(Collectors.groupingBy(participant -> participant.getEvent().getId()));
+        Map<Long, EventCounts> countsByEventId = items.isEmpty() ? Map.of()
+                : eventParticipantRepository.countForEventList(items.stream().map(Event::getId).toList()).stream()
+                        .collect(Collectors.toMap(EventCounts::getEventId, row -> row));
         for (Event event : items) {
-            List<EventParticipant> eventParticipants = participantsByEventId.getOrDefault(event.getId(), List.of());
-            long registeredCount = eventParticipants.stream().filter(this::isRegisteredParticipant).count();
-            long onLocationCount = eventParticipants.stream()
-                    .filter(participant -> "on_location".equals(getHariHStatus(participant))
-                            || (participant.getAttendanceStatus() != null
-                            && "attended".equalsIgnoreCase(participant.getAttendanceStatus().name())))
-                    .count();
+            EventCounts counts = countsByEventId.get(event.getId());
+            long registeredCount = counts == null ? 0 : counts.getRegisteredCount();
+            long onLocationCount = counts == null ? 0 : counts.getOnLocationCount();
             int targetParticipants = event.getTargetParticipants() != null ? event.getTargetParticipants() : 0;
 
             event.setRegisteredCount((int) registeredCount);

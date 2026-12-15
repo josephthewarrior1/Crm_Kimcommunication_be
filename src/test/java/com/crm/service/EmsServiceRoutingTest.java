@@ -60,6 +60,7 @@ class EmsServiceRoutingTest {
         ReflectionTestUtils.setField(service, "emsV2Client", v2);
         ReflectionTestUtils.setField(service, "eventParticipantRepository", participants);
         ReflectionTestUtils.setField(service, "databaseRepository", databases);
+        EmsReaderFixture.use(service, databases, List.of());
         ReflectionTestUtils.setField(service, "databaseEmailRepository", emails);
         ReflectionTestUtils.setField(service, "companyRepository", companies);
         ReflectionTestUtils.setField(service, "eventParticipantActivityRepository", activities);
@@ -221,7 +222,7 @@ class EmsServiceRoutingTest {
         verify(v2, times(2)).getEventParticipants(42L);
         verify(participants, times(3)).findByEventId(1L);
         verify(participants, times(3)).findByEventId(2L);
-        verify(databases, times(4)).findAll();
+        verify(databases, never()).findAll();
         verify(databases, times(2)).flush();
         verifyNoMoreInteractions(v2, participants, databases);
         verifyNoInteractions(emails, companies, activities);
@@ -346,7 +347,7 @@ class EmsServiceRoutingTest {
         when(companies.findByNameIgnoreCase("Fixture Company")).thenReturn(Optional.of(company));
         when(companies.save(company)).thenReturn(company);
         database.setEmails(new ArrayList<>(List.of(DatabaseEmail.builder().email("member@fixture.example").isCorporate(true).build())));
-        when(databases.findAll()).thenReturn(List.of(database));
+        EmsReaderFixture.use(service, databases, List.of(database));
         when(emails.existsByDatabaseIdAndEmailIgnoreCase(101L, "member@fixture.example")).thenReturn(true);
         when(participants.findByEventId(1L)).thenReturn(List.of(participant));
         when(participants.findByEventIdAndDatabaseId(1L, 101L)).thenReturn(Optional.of(participant));

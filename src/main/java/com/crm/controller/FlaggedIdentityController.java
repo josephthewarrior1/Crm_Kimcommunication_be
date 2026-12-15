@@ -98,7 +98,7 @@ public class FlaggedIdentityController {
         if (securityHelper.getAuthenticatedUser(authHeader) == null) {
             return ResponseEntity.status(401).body("Unauthorized");
         }
-        return ResponseEntity.ok(flaggedIdentityRepository.findAll());
+        return ResponseEntity.ok(flaggedIdentityRepository.findSnapshot());
     }
 
     @GetMapping("/list")

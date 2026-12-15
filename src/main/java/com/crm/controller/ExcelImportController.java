@@ -36,6 +36,9 @@ public class ExcelImportController {
     private DatabaseRepository databaseRepository;
 
     @Autowired
+    private ExcelContactReader excelContacts;
+
+    @Autowired
     private DatabaseEmailRepository databaseEmailRepository;
 
     @Autowired
@@ -366,10 +369,7 @@ public class ExcelImportController {
         try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
             Sheet sheet = prepareImportSheet(workbook, participantImport);
             int branchColumn = validateHeaders(sheet.getRow(0));
-            // ponytail: one snapshot, O(rows * contacts); index identities if large imports become slow.
-            List<Database> databases = databaseRepository.findForExcelImport(DatabaseDestination.fromValue(destination)).stream()
-                    .filter(database -> DatabaseDestination.isExact(database.getDatabaseDestination(), DatabaseDestination.fromValue(destination)))
-                    .toList();
+            List<Database> databases = workbookContacts(sheet, DatabaseDestination.fromValue(destination));
             List<Company> knownCompanies = participantImport ? List.of() : companyRepository.findAll();
             List<CompanyBranch> knownBranches = participantImport ? List.of() : companyBranchRepository.findAll();
             List<RowPreview> previews = new ArrayList<>();
@@ -592,6 +592,38 @@ public class ExcelImportController {
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of("message", "Gagal memvalidasi Excel: " + e.getMessage()));
         }
+    }
+
+    private List<Database> workbookContacts(Sheet sheet, DatabaseDestination destination) {
+        // Superset only. The existing per-row checks still decide ownership and conflicts.
+        boolean participant = destination == DatabaseDestination.PARTICIPANT;
+        Set<String> names = new HashSet<>(), emails = new HashSet<>(), phones = new HashSet<>();
+        for (int r = 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null || isBlankRow(row)) continue;
+            emails.addAll(emailTokens(cell(row, 13) + ";" + cell(row, 14)));
+            String raw = cell(row, 12);
+            if (participant) {
+                // Participant matching checks the original cell, conflict checks use the cleaned value.
+                phones.addAll(ContactPhone.normalizedNumbers(raw));
+                phones.addAll(ContactPhone.normalizedNumbers(ContactPhone.clean(raw)));
+            } else {
+                // Blank names may still match the same company.
+                names.add(normalizeKey(cell(row, 5) + " " + cell(row, 6)));
+                String phone = formatNormalizedPhone(cleanPhone(raw));
+                if (phone != null) phones.add(phone);
+            }
+        }
+        return excelContacts.read(destination, key -> {
+            if (emails.contains(normalizeKey(key.email()))) return true;
+            if (participant) {
+                return !phones.isEmpty() && (!Collections.disjoint(phones, ContactPhone.normalizedNumbers(key.mobile()))
+                        || !Collections.disjoint(phones, ContactPhone.normalizedNumbers(key.normalized())));
+            }
+            return names.contains(normalizeKey(Objects.toString(key.firstName(), "") + " "
+                    + Objects.toString(key.lastName(), ""))) || phones.contains(formatNormalizedPhone(key.mobile()))
+                    || phones.contains(formatNormalizedPhone(key.normalized()));
+        });
     }
 
     private Sheet prepareImportSheet(Workbook workbook, boolean participantImport) {

@@ -72,7 +72,7 @@ class FlaggedIdentityReadTest {
 
     @Test void snapshotAndOptionsOnlyReadPersistedFlagsAndStatusChoices() {
         var cleared = FlaggedIdentity.builder().id(21L).status(FlagStatus.cleared).build();
-        when(flags.findAll()).thenReturn(List.of(confirmed, cleared));
+        when(flags.findSnapshot()).thenReturn(List.of(confirmed, cleared));
 
         var snapshot = controller.getFlaggedIdentitySnapshot("actor");
         var options = controller.getFlaggedIdentityFilterOptions("actor");
@@ -82,7 +82,7 @@ class FlaggedIdentityReadTest {
         assertEquals(200, options.getStatusCode().value());
         assertTrue(((List<?>) ((Map<?, ?>) options.getBody()).get("statuses"))
                 .containsAll(List.of("suspected", "confirmed", "cleared")));
-        verify(flags).findAll();
+        verify(flags).findSnapshot();
         verifyNoMoreInteractions(flags);
         verifyNoInteractions(databases, participants);
     }

@@ -78,7 +78,12 @@ class ParticipantOrganizationFieldsTest {
         Database participant=fullParticipant();
         Map<String,String> sorts=Map.of("companyName","example campus","groupName","campus group","brandName","campus brand","industry","education");
         for(var entry:sorts.entrySet())assertEquals(entry.getValue(),ReflectionTestUtils.invokeMethod(controller,"getSortString",participant,entry.getKey()));
-        Map<?,?> analytics=ReflectionTestUtils.invokeMethod(controller,"databaseAnalytics",List.of(participant),"participant");
+        participant.setId(42L);
+        DatabaseSearchFixture.stubReadQueries(databases, mock(FlaggedIdentityRepository.class));
+        when(databases.findAllWithSearchDetails()).thenReturn(List.of(participant));
+        var page = (Map<?, ?>) controller.getDatabasesList(null, null, null, null, null, null, null,
+                "all", "industry", "asc", 1, 10, "participant", "test").getBody();
+        Map<?, ?> analytics = (Map<?, ?>) page.get("analytics");
         assertEquals(List.of(Map.of("name","Education","count",1L)),analytics.get("industries"));
         Database company=Database.builder().databaseDestination(DatabaseDestination.COMPANY).institutionName("Ignored campus")
                 .organizationIndustry("Ignored participant industry").company(Company.builder().name("Original Company").industry("Manufacturing").build()).build();

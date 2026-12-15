@@ -50,7 +50,7 @@ class EmsCompanyReviewSyncTest {
         contact.setEmails(new ArrayList<>(List.of(DatabaseEmail.builder().id(11L).database(contact).email("member@company.example")
                 .emailType("company").isCorporate(true).isPrimary(true).isVerified(true).domain("company.example").createdAt(originalTime).build())));
         contacts.add(contact);
-        when(databases.findAll()).thenReturn(contacts);
+        EmsReaderFixture.use(service, databases, contacts);
         when(databases.save(any())).thenAnswer(call -> { Database value=call.getArgument(0);if(value.getId()==null){value.setId(ids.incrementAndGet());contacts.add(value);}return value; });
         when(participants.findByEventId(anyLong())).thenAnswer(call -> links.stream().filter(link -> link.getEvent().getId().equals(call.getArgument(0))).toList());
         when(participants.findByEventIdAndDatabaseId(anyLong(), anyLong())).thenAnswer(call -> links.stream().filter(link -> link.getEvent().getId().equals(call.getArgument(0)) && link.getDatabase().getId().equals(call.getArgument(1))).findFirst());

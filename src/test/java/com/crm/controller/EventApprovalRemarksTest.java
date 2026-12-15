@@ -60,32 +60,53 @@ class EventApprovalRemarksTest {
         mvc = standaloneSetup(controller).build();
     }
 
-    @Test void eventListLoadsParticipantsForTheVisiblePageOnly() throws Exception {
+    @Test void eventListLoadsCountsForTheVisiblePageOnly() throws Exception {
         event.setDateStart(LocalDate.of(2026, 11, 20));
         event.setTargetParticipants(2);
         Event newer = Event.builder().id(2L).name("Newer review event").dateStart(LocalDate.of(2026, 11, 21)).build();
         Event restricted = Event.builder().id(3L).name("Restricted review event").dateStart(LocalDate.of(2026, 11, 22)).build();
         authenticate(Role.MANAGER, Set.of(1L, 2L));
         when(events.findAll()).thenReturn(List.of(event, newer, restricted));
-        EventParticipant arrived = participant(1, ParticipantStatus.white);
-        arrived.setAttendanceStatus(AttendanceStatus.attended);
-        arrived.setReminderHariH("on_the_way");
-        EventParticipant reminded = participant(2, ParticipantStatus.green);
-        reminded.setReminderHariH("ON_LOCATION");
-        when(participants.findByEventIdIn(List.of(1L))).thenReturn(List.of(arrived, reminded, participant(3, ParticipantStatus.white)));
+        var counts = mock(EventParticipantRepository.EventCounts.class);
+        when(counts.getEventId()).thenReturn(1L);
+        when(counts.getRegisteredCount()).thenReturn(3L);
+        when(counts.getOnLocationCount()).thenReturn(2L);
+        when(participants.countForEventList(List.of(1L))).thenReturn(List.of(counts));
 
         JsonNode page = json.readTree(mvc.perform(get("/api/events/list").param("search", "review")
                 .param("page", "2").param("size", "1").header("Authorization", "Bearer test"))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
         assertEquals(2, page.path("total").asInt());
         assertEquals(List.of(1L), ids(page));
-        assertEquals(2, page.at("/items/0/registeredCount").asInt());
+        assertEquals(3, page.at("/items/0/registeredCount").asInt());
         assertEquals(2, page.at("/items/0/onLocationCount").asInt());
         assertTrue(page.at("/items/0/targetAchieved").asBoolean());
 
         mvc.perform(get("/api/events/list").param("page", "3").param("size", "1").header("Authorization", "Bearer test"))
                 .andExpect(status().isOk());
-        verify(participants).findByEventIdIn(List.of(1L));
+        verify(participants).countForEventList(List.of(1L));
+        verifyNoMoreInteractions(participants);
+    }
+
+    @Test void eventListSkipsCountsWhenUserHasNoAssignedEvents() throws Exception {
+        authenticate(Role.USER, Set.of());
+        when(events.findAll()).thenReturn(List.of(event));
+        JsonNode page = json.readTree(mvc.perform(get("/api/events/list").header("Authorization", "Bearer test"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertEquals(0, page.path("total").asInt(-1));
+        assertTrue(page.path("items").isArray() && page.path("items").isEmpty());
+        verifyNoInteractions(participants);
+    }
+
+    @Test void eventListShowsZeroCountsWhenAnEventHasNoParticipants() throws Exception {
+        event.setTargetParticipants(1);
+        when(events.findAll()).thenReturn(List.of(event));
+        JsonNode page = json.readTree(mvc.perform(get("/api/events/list").header("Authorization", "Bearer test"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        assertEquals(0, page.at("/items/0/registeredCount").asInt(-1));
+        assertEquals(0, page.at("/items/0/onLocationCount").asInt(-1));
+        assertFalse(page.at("/items/0/targetAchieved").asBoolean(true));
+        verify(participants).countForEventList(List.of(1L));
         verifyNoMoreInteractions(participants);
     }
 

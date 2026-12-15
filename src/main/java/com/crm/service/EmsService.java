@@ -35,6 +35,9 @@ public class EmsService {
     private DatabaseRepository databaseRepository;
 
     @Autowired
+    private EmsContactReader emsContacts;
+
+    @Autowired
     private DatabaseEmailRepository databaseEmailRepository;
 
     @Autowired
@@ -278,12 +281,6 @@ public class EmsService {
         Object raw = officeRegistrations != null ? officeRegistrations : getEventParticipants(event.getEmsEventId(), event.getEmsSource());
         if (raw instanceof Map && ((Map) raw).get("data") instanceof List) raw = ((Map) raw).get("data");
         if (!(raw instanceof List)) throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Data peserta EMS tidak valid.");
-        List<Database> contacts = databaseRepository.findAll().stream()
-                .filter(contact -> DatabaseDestination.effective(contact.getDatabaseDestination()) == destination).toList();
-        EmsContactIndex contactIndex = new EmsContactIndex(contacts);
-        List<EventParticipant> participants = eventParticipantRepository.findByEventId(event.getId()).stream()
-                .filter(participant -> participant.getDatabase() != null
-                        && DatabaseDestination.effective(participant.getDatabase().getDatabaseDestination()) == destination).toList();
         Map<String, Database> matches = new HashMap<>();
         List<Map> accepted = new ArrayList<>();
         List<Map<String, Object>> rows = new ArrayList<>();
@@ -298,11 +295,16 @@ public class EmsService {
         Set<String> incompleteSharedEmails = new HashSet<>();
         Map<String, Set<String>> plannedSharedPhones = new HashMap<>();
         Map<String, IdentityReview> identityReviews = new HashMap<>();
+        Set<String> incomingEmails = new HashSet<>();
+        Set<String> incomingPhones = new HashSet<>();
         for (Object item : (List) raw) {
             if (!(item instanceof Map)) continue;
             Registration incoming = registration((Map) item);
+            if (!incoming.email().isBlank()) incomingEmails.add(incoming.email());
+            Set<String> numbers = ContactPhone.normalizedNumbers(incoming.phone());
+            incomingPhones.addAll(numbers);
             if (!identityName(incoming.firstName() + " " + incoming.lastName()).isBlank()) {
-                for (String number : ContactPhone.normalizedNumbers(incoming.phone())) incomingPhoneNames.computeIfAbsent(number, ignored -> new HashSet<>())
+                for (String number : numbers) incomingPhoneNames.computeIfAbsent(number, ignored -> new HashSet<>())
                         .add(identityName(incoming.firstName() + " " + incoming.lastName()));
             }
             boolean publicCompanyEmail = destination == DatabaseDestination.COMPANY && ContactEmailCategory.isPublicPersonalEmail(incoming.email());
@@ -311,8 +313,13 @@ public class EmsService {
                         .add(identityName(incoming.firstName() + " " + incoming.lastName()));
             }
             if (publicCompanyEmail && (identityName(incoming.firstName() + " " + incoming.lastName()).isBlank()
-                    || ContactPhone.normalizedNumbers(incoming.phone()).isEmpty())) incompleteSharedEmails.add(incoming.email());
+                    || numbers.isEmpty())) incompleteSharedEmails.add(incoming.email());
         }
+        EmsPreviewDigest digest = new EmsPreviewDigest(event, raw);
+        EmsContactIndex contactIndex = emsContacts.read(destination, incomingEmails, incomingPhones, digest);
+        List<EventParticipant> participants = eventParticipantRepository.findByEventId(event.getId()).stream()
+                .filter(participant -> participant.getDatabase() != null
+                        && DatabaseDestination.effective(participant.getDatabase().getDatabaseDestination()) == destination).toList();
         int created = 0, existing = 0, rejected = 0, row = 0;
         for (Object item : (List) raw) {
             row++;
@@ -612,7 +619,7 @@ public class EmsService {
             }
             // Equivalent source snapshots use a stable choice, never API row order.
             Map<String, String> snapshot = latest.stream().map(snapshots::get)
-                    .min(Comparator.comparing(this::fingerprint)).orElseThrow();
+                    .min(Comparator.comparing(EmsPreviewDigest::fingerprint)).orElseThrow();
             contactSnapshots.put(group.getKey(), snapshot);
         }
         for (Map<String, Object> previewRow : rows) {
@@ -677,17 +684,6 @@ public class EmsService {
                 }
             }
         }
-        List<Object> contactState = contacts.stream().sorted(Comparator.comparing(Database::getId, Comparator.nullsFirst(Comparator.naturalOrder())))
-                .map(contact -> (Object) Arrays.asList(contact.getId(), contact.getUpdatedAt(), contact.getDatabaseDestination(), contact.getIsActive(),
-                        contact.getFirstName(), contact.getLastName(), contact.getMobilePhone(), contact.getNormalizedPhone(), contact.getCompany() == null ? null : contact.getCompany().getId(),
-                        contact.getCompany() == null ? null : contact.getCompany().getName(),
-                        contact.getInstitutionName(), contact.getSalutation(), contact.getPositionLevel(), contact.getSpecialityDivision(), contact.getJobTitle(),
-                        contact.getOrganizationGroupName(), contact.getOrganizationBrandName(), contact.getOrganizationAddress(), contact.getOrganizationOfficePhone(),
-                        contact.getOrganizationIndustry(), contact.getOrganizationSizeRevenue(), contact.getOrganizationSizeEmployee(), contact.getOrganizationBranchName(),
-                        contact.getOrganizationPostalCode(), contact.getOrganizationWebsite(),
-                        contact.getEmails() == null ? List.of() : contact.getEmails().stream().filter(Objects::nonNull)
-                                .map(email -> Arrays.asList(email.getId(), safe(email.getEmail()), email.getEmailType(), email.getIsCorporate(), email.getIsPrimary()))
-                                .sorted(Comparator.comparing(Objects::toString)).toList())).toList();
         List<Object> participantState = participants.stream().sorted(Comparator.comparing(EventParticipant::getId, Comparator.nullsFirst(Comparator.naturalOrder()))).map(participant -> (Object) Arrays.asList(participant.getId(),
                 participant.getDatabase() == null ? null : participant.getDatabase().getId(), participant.getUpdatedAt(),
                 participant.getEmsApprovalStatus(), participant.getPreEventApprovalStatus(), participant.getConfirmationStatus(),
@@ -695,9 +691,7 @@ public class EmsService {
                 participant.getRawEmsIdentityReviewMessage(), participant.getRawEmsClientDeclineReviewRequired())).toList();
         Map<String, Long> matchedIds = new TreeMap<>();
         matches.forEach((key, contact) -> matchedIds.put(key, contact.getId()));
-        List<Object> previewState = new ArrayList<>(Arrays.asList(event.getId(), event.getEmsEventId(), event.getEmsSource(), destination, raw, contactState, participantState, matchedIds, aliases, effectiveApprovals));
-        if (event.getEmsSource() == EmsSource.TAGTOG) previewState.add(event.getTagtogEmsDatasetId());
-        String token = fingerprint(previewState);
+        String token = digest.finish(event, participantState, matchedIds, aliases, effectiveApprovals);
         Map<String, Object> preview = new LinkedHashMap<>();
         preview.put("destination", destination); preview.put("totalRows", rows.size()); preview.put("newCount", created);
         preview.put("existingCount", existing); preview.put("rejectedCount", rejected);
@@ -836,24 +830,6 @@ public class EmsService {
                     row.put("crmPreEventApprovalStatus", participant.getPreEventApprovalStatus());
                     row.put("crmClientApprovalStatus", participant.getConfirmationStatus());
                 });
-    }
-
-    private Object canonical(Object value) {
-        if (value instanceof Map<?, ?> map) {
-            Map<String, Object> sorted = new TreeMap<>();
-            map.forEach((key, entry) -> sorted.put(String.valueOf(key), canonical(entry)));
-            return sorted;
-        }
-        if (value instanceof List<?> list) return list.stream().map(this::canonical).toList();
-        if (value instanceof Enum<?> || value instanceof java.time.temporal.TemporalAccessor) return value.toString();
-        return value;
-    }
-
-    private String fingerprint(Object value) {
-        try {
-            byte[] bytes = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsBytes(canonical(value));
-            return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (Exception failure) { throw new IllegalStateException("Tidak dapat memverifikasi preview sync.", failure); }
     }
 
     @Transactional

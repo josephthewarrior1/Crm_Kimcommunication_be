@@ -35,7 +35,7 @@ class EmsContactIndexTest {
         email.getEmails().add(DatabaseEmail.builder().email("user@example.invalid").build());
         Database legacyPhone = contact(20, "legacy@example.invalid");
         legacyPhone.setNormalizedPhone("6281100000001");
-        when(databases.findAll()).thenReturn(List.of(phone, excluded, email, legacyPhone));
+        EmsReaderFixture.use(service, databases, List.of(phone, excluded, email, legacyPhone));
 
         var preview = service.previewOfficeParticipants(event,
                 List.of(row("user@example.invalid", "+62 811 0000 0001, 081100000002")));
@@ -62,7 +62,7 @@ class EmsContactIndexTest {
 
     @Test void confirmRebuildsFromCurrentContactsAndRejectsStalePreviewWithoutWrites() {
         Database owner = contact(3, "old@example.invalid");
-        when(databases.findAll()).thenReturn(List.of(owner));
+        EmsReaderFixture.use(service, databases, List.of(owner));
         var registrations = List.of(row("new@example.invalid", "081100000003"));
         var preview = service.previewOfficeParticipants(event, registrations);
         assertEquals(1, preview.get("newCount"));
@@ -77,11 +77,13 @@ class EmsContactIndexTest {
 
     @Test void unrelatedProfilesAreReadOnlyForIndexAndFingerprintAcrossManyRows() {
         Database unrelated = spy(contact(9, "other@example.invalid"));
-        when(databases.findAll()).thenReturn(List.of(unrelated));
+        EmsReaderFixture.use(service, databases, List.of(unrelated));
         var registrations = IntStream.range(0, 100).mapToObj(i -> row("user" + i + "@example.invalid", "")).toList();
         assertEquals(100, service.previewOfficeParticipants(event, registrations).get("newCount"));
-        verify(unrelated, atMost(2)).getMobilePhone();
-        verify(unrelated, atMost(2)).getNormalizedPhone();
+        verify(databases, never()).findAll();
+        verify(databases, never()).findSearchDetailsByIdIn(anyList());
+        verify(unrelated, atMost(3)).getMobilePhone();
+        verify(unrelated, atMost(3)).getNormalizedPhone();
         verify(unrelated, atMost(4)).getEmails();
     }
 

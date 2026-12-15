@@ -14,7 +14,25 @@ public interface EventParticipantRepository extends JpaRepository<EventParticipa
 
     List<EventParticipant> findByEventId(Long eventId);
 
-    List<EventParticipant> findByEventIdIn(List<Long> eventIds);
+    interface EventCounts {
+        Long getEventId();
+        long getRegisteredCount();
+        long getOnLocationCount();
+    }
+
+    // Event cards use the registration rules for all sources, including legacy "confirmed".
+    // An attended participant counts on location even when a reminder says otherwise.
+    @Query("""
+            select p.event.id as eventId,
+                   sum(case when cast(p.participantStatus as string) in ('registered', 'green', 'confirm', 'confirmed')
+                              or p.attendanceStatus in (registered, attended) then 1 else 0 end) as registeredCount,
+                   sum(case when lower(p.reminderHariH) = 'on_location'
+                              or p.attendanceStatus = attended then 1 else 0 end) as onLocationCount
+            from EventParticipant p
+            where p.event.id in :eventIds
+            group by p.event.id
+            """)
+    List<EventCounts> countForEventList(@Param("eventIds") List<Long> eventIds);
 
     @Query(value = "SELECT id FROM event_participants WHERE id IN (:ids) AND (:allEvents OR event_id IN (:eventIds)) ORDER BY id FOR UPDATE", nativeQuery = true)
     List<Long> lockParticipantIds(@Param("ids") List<Long> ids, @Param("allEvents") boolean allEvents,

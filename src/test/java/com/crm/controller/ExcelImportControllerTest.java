@@ -28,6 +28,7 @@ import static org.mockito.Mockito.*;
 
 class ExcelImportControllerTest {
     private ExcelImportController controller;
+    private ExcelContactReader reader;
     private DatabaseRepository databases;
     private DatabaseEmailRepository emails;
     private CompanyRepository companies;
@@ -41,7 +42,7 @@ class ExcelImportControllerTest {
         controller = new ExcelImportController();
         databases = mock(DatabaseRepository.class);
         when(databases.tryLockImportDestination(anyInt())).thenReturn(true);
-        when(databases.findForExcelImport(any(DatabaseDestination.class))).thenAnswer(call -> databases.findAll());
+        reader = ExcelReaderFixture.install(controller, databases);
         emails = mock(DatabaseEmailRepository.class);
         companies = mock(CompanyRepository.class);
         branches = mock(CompanyBranchRepository.class);
@@ -170,6 +171,25 @@ class ExcelImportControllerTest {
         assertEquals(1, body.get("skippedCount"));
         assertEquals("Existing Job", existing.getJobTitle());
         assertEquals("081234567890", existing.getMobilePhone());
+    }
+
+    @Test
+    void previewOnlyLoadsMatchingNamesPhonesAndEmailsWithinDestination() throws Exception {
+        Database byName = contact(1L, " ANDI  ", "person", null);
+        Database byMail = contact(2L, "Other", "Email", null);
+        byMail.getEmails().add(email(byMail, "other@gmail.com", false, true));
+        byMail.getEmails().add(email(byMail, "  TEST@GMAIL.COM ", false, false));
+        Database byPhone = contact(3L, "Other", "Phone", null);
+        byPhone.setNormalizedPhone("+62 812-3456-7890");
+        Database unrelated = contact(4L, "Different", "Person", "081111111111");
+        Database excluded = contact(5L, "Andi", "Person", "081234567890");
+        excluded.setDatabaseDestination(DatabaseDestination.PARTICIPANT);
+        when(databases.findAll()).thenReturn(List.of(byName, byMail, byPhone, unrelated, excluded));
+
+        var result = preview(file(row("Andi", "081234567890", "office@example.com", "test@gmail.com")));
+
+        assertEquals(1, result.getConflictCount());
+        verify(databases).findSearchDetailsByIdIn(List.of(1L, 2L, 3L));
     }
 
     @Test
@@ -449,7 +469,7 @@ class ExcelImportControllerTest {
         var body = (java.util.Map<?, ?>) result.getBody();
         assertEquals("IMPORT_IN_PROGRESS", body.get("code"));
         verify(databases).tryLockImportDestination(1);
-        verify(databases, never()).findForExcelImport(any());
+        verify(reader, never()).read(any(), any());
         verify(databases, never()).findAll();
         verify(databases, never()).save(any());
         verifyNoInteractions(emails, companies, branches, groups);
@@ -458,12 +478,12 @@ class ExcelImportControllerTest {
     @Test
     void importLocksTheExplicitDestinationBeforeFreshScopedPreview() throws Exception {
         assertEquals(200, controller.importDatabases(file(row("Andi", "081234567890", "office@example.com", "")), "company", "test").getStatusCode().value());
-        var sequence = inOrder(databases);
+        var sequence = inOrder(databases, reader);
         sequence.verify(databases).tryLockImportDestination(1);
-        sequence.verify(databases).findForExcelImport(DatabaseDestination.COMPANY);
+        sequence.verify(reader).read(eq(DatabaseDestination.COMPANY), any());
         assertEquals(200, controller.importDatabases(file(row("Student", "081234567891", "student@gmail.com", "")), "participant", "test").getStatusCode().value());
         sequence.verify(databases).tryLockImportDestination(2);
-        sequence.verify(databases).findForExcelImport(DatabaseDestination.PARTICIPANT);
+        sequence.verify(reader).read(eq(DatabaseDestination.PARTICIPANT), any());
         verify(databases, times(1)).tryLockImportDestination(1);
         verify(databases, times(1)).tryLockImportDestination(2);
     }
@@ -475,7 +495,7 @@ class ExcelImportControllerTest {
         assertEquals(400, controller.importDatabases(new MockMultipartFile("file", new byte[0]), "company", "test").getStatusCode().value());
         assertEquals(401, controller.importDatabases(upload, "company", "unknown").getStatusCode().value());
         verify(databases, never()).tryLockImportDestination(anyInt());
-        verify(databases, never()).findForExcelImport(any());
+        verify(reader, never()).read(any(), any());
     }
 
     @Test

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check TAGTOG CRM for an out-of-memory exit every 45 seconds
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=45s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

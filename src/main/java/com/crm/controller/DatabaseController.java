@@ -16,6 +16,12 @@ import com.crm.repository.CompanyBranchRepository;
 import com.crm.repository.DatabaseEmailRepository;
 import com.crm.repository.DatabaseRepository;
 import com.crm.repository.DatabaseSearchRow;
+import com.crm.repository.PostgresContactSearch;
+import com.crm.repository.PostgresContactSearch.Choice;
+import com.crm.repository.PostgresContactSearch.Criteria;
+import com.crm.repository.PostgresContactSearch.Page;
+import com.crm.util.ContactLabels;
+import static com.crm.util.ContactLabels.*;
 import com.crm.repository.EventParticipantRepository;
 import com.crm.repository.RemovalRequestRepository;
 import com.crm.repository.FlaggedIdentityRepository;
@@ -46,6 +52,9 @@ public class DatabaseController {
 
     @Autowired
     private DatabaseRepository databaseRepository;
+
+    @Autowired
+    private PostgresContactSearch postgresSearch;
 
     @Autowired
     private CompanyRepository companyRepository;
@@ -102,29 +111,15 @@ public class DatabaseController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        List<Database> visibleDatabases = DatabaseSearchRow.searchContacts(databaseRepository.findVisibleSearchRows());
-
-        long participantCount = visibleDatabases.stream().filter(database ->
-                DatabaseDestination.effective(database.getDatabaseDestination()).includesParticipant()).count();
-        long companyCount = visibleDatabases.stream().filter(database ->
-                DatabaseDestination.effective(database.getDatabaseDestination()).includesCompany()).count();
-        List<Database> categoryDatabases = visibleDatabases.stream()
-                .filter(database -> matchesDestination(database, destination)).toList();
-        long totalVisible = categoryDatabases.size();
-        long cleanCount = categoryDatabases.stream().filter(database -> !isIncompleteForDestination(database, destination)).count();
-        long dirtyCount = totalVisible - cleanCount;
-
-        List<Database> filteredDatabases = filterDatabases(searchDatabases(categoryDatabases.stream(), search, tab, destination),
-                        groupId, companyId, branchId, positionLevel, industry, city)
-                .sorted(buildComparator(sortBy, sortOrder))
-                .toList();
-
         int safeSize = size == null ? 10 : Math.max(1, Math.min(size, 200));
         int safePage = page == null ? 1 : Math.max(1, page);
-        int total = filteredDatabases.size();
-        int fromIndex = (int) Math.min((safePage - 1L) * safeSize, total);
-        int toIndex = Math.min(fromIndex + safeSize, total);
-        List<Long> pageIds = filteredDatabases.subList(fromIndex, toIndex).stream().map(Database::getId).toList();
+        long offset = (safePage - 1L) * safeSize;
+        var criteria = new Criteria(search, groupId, companyId, branchId, positionLevel, industry, city, tab, destination);
+        Page result = postgresSearch != null && postgresSearch.supported()
+                ? postgresSearch.page(criteria, sortBy, sortOrder, safeSize, offset)
+                : localPage(criteria, sortBy, sortOrder, safeSize, offset);
+
+        List<Long> pageIds = result.ids();
         List<Database> pageItems = List.of();
         if (!pageIds.isEmpty()) {
             Map<Long, Database> details = databaseRepository.findSearchDetailsByIdIn(pageIds).stream()
@@ -135,12 +130,43 @@ public class DatabaseController {
         return ResponseEntity.ok(Map.of(
                 "page", safePage,
                 "size", safeSize,
-                "total", total,
-                "totalPages", (int) Math.ceil(total / (double) safeSize),
+                "total", result.total(),
+                "totalPages", (int) Math.ceil(result.total() / (double) safeSize),
                 "items", pageItems,
-                "analytics", databaseAnalytics(filteredDatabases, destination),
-                "destinations", Map.of("company", companyCount, "participant", participantCount),
-                "summary", Map.of("all", totalVisible, "clean", cleanCount, "dirty", dirtyCount)));
+                "analytics", databaseAnalytics(result),
+                "destinations", Map.of("company", result.companies(), "participant", result.participants()),
+                "summary", Map.of("all", result.visible(), "clean", result.clean(), "dirty", result.visible() - result.clean())));
+    }
+
+    // H2/local profile. PostgreSQL computes these counts and ordered page keys without hydrating contacts.
+    private Page localPage(Criteria c, String sortBy, String sortOrder, int size, long offset) {
+        String destination = c.destination();
+        List<Database> visibleDatabases = DatabaseSearchRow.searchContacts(databaseRepository.findVisibleSearchRows());
+
+        long participantCount = visibleDatabases.stream().filter(database ->
+                DatabaseDestination.effective(database.getDatabaseDestination()).includesParticipant()).count();
+        long companyCount = visibleDatabases.stream().filter(database ->
+                DatabaseDestination.effective(database.getDatabaseDestination()).includesCompany()).count();
+        List<Database> categoryDatabases = visibleDatabases.stream()
+                .filter(database -> matchesDestination(database, destination)).toList();
+        long totalVisible = categoryDatabases.size();
+        long cleanCount = categoryDatabases.stream().filter(database -> !isIncompleteForDestination(database, destination)).count();
+
+        List<Database> filteredDatabases = filterDatabases(searchDatabases(categoryDatabases.stream(), c.search(), c.tab(), destination),
+                        c.groupId(), c.companyId(), c.branchId(), c.position(), c.industry(), c.city())
+                .sorted(buildComparator(sortBy, sortOrder))
+                .toList();
+
+        List<Long> ids = filteredDatabases.stream().skip(offset).limit(size).map(Database::getId).toList();
+        long dirty = 0;
+        Map<String, Long> industries = new LinkedHashMap<>();
+        for (Database database : filteredDatabases) {
+            if (isIncompleteForDestination(database, destination)) dirty++;
+            String industry = DatabaseDestination.isExact(database.getDatabaseDestination(), DatabaseDestination.PARTICIPANT)
+                    ? database.getOrganizationIndustry() : database.getCompany() != null ? database.getCompany().getIndustry() : null;
+            industries.merge(industry, 1L, Long::sum);
+        }
+        return new Page(ids, companyCount, participantCount, totalVisible, cleanCount, filteredDatabases.size(), dirty, industries);
     }
 
     @GetMapping("/export")
@@ -174,6 +200,7 @@ public class DatabaseController {
     }
 
     @GetMapping("/filter-options")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ResponseEntity<?> getDatabaseFilterOptions(
             @RequestParam(required = false) String search,
             @RequestParam(required = false) Long groupId,
@@ -190,63 +217,19 @@ public class DatabaseController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        var visible = DatabaseSearchRow.searchContacts(databaseRepository.findVisibleSearchRows()).stream()
-                .filter(database -> matchesDestination(database, destination));
-        List<Database> matches = searchDatabases(visible, search, tab, destination).toList();
-        var groupScopedDatabases = filterDatabases(matches.stream(), null, companyId, branchId, positionLevel, industry, city);
-        var companyScopedDatabases = filterDatabases(matches.stream(), groupId, null, branchId, positionLevel, industry, city);
-        var branchScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, null, positionLevel, industry, city);
-        var cityScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, positionLevel, industry, null);
-        var industryScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, positionLevel, null, city);
-        var positionScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, null, industry, city);
+        Map<String, List<Choice>> choices;
+        if (postgresSearch != null && postgresSearch.supported()) {
+            choices = postgresSearch.options(new Criteria(search, groupId, companyId, branchId, positionLevel,
+                    industry, city, tab, destination));
+        } else {
+            choices = localOptions(search, groupId, companyId, branchId, positionLevel, industry, city, tab, destination);
+        }
 
-        List<Map<String, Object>> groups = groupScopedDatabases
-                .filter(database -> database.getCompany() != null && database.getCompany().getGroup() != null)
-                .collect(Collectors.toMap(
-                        database -> database.getCompany().getGroup().getId(),
-                        database -> database.getCompany().getGroup(),
-                        (existing, replacement) -> existing,
-                        LinkedHashMap::new
-                ))
-                .values().stream()
-                .sorted(Comparator.comparing(group -> safe(group.getName()).toLowerCase(Locale.ROOT)))
-                .map(group -> Map.<String, Object>of(
-                        "id", group.getId(),
-                        "name", safe(group.getName())
-                ))
-                .toList();
-
-        List<Map<String, Object>> companies = companyScopedDatabases
-                .filter(database -> database.getCompany() != null)
-                .collect(Collectors.toMap(
-                        database -> database.getCompany().getId(),
-                        Database::getCompany,
-                        (existing, replacement) -> existing,
-                        LinkedHashMap::new
-                ))
-                .values().stream()
-                .sorted(Comparator.comparing(company -> safe(company.getName()).toLowerCase(Locale.ROOT)))
-                .map(company -> Map.<String, Object>of(
-                        "id", company.getId(),
-                        "name", safe(company.getName())
-                ))
-                .toList();
-
-        List<Map<String, Object>> branches = branchScopedDatabases
-                .map(Database::getBranch)
-                .filter(java.util.Objects::nonNull)
-                .collect(Collectors.toMap(CompanyBranch::getId, branch -> branch,
-                        (existing, replacement) -> existing, LinkedHashMap::new))
-                .values().stream()
-                .sorted(Comparator.comparing(branch -> safe(branch.getName()).toLowerCase(Locale.ROOT)))
-                .map(branch -> Map.<String, Object>of("id", branch.getId(), "companyId", branch.getCompanyId(), "name", safe(branch.getName())))
-                .toList();
-
-        List<Map<String, String>> cities = cityScopedDatabases
-                .map(this::contactCity)
+        List<Map<String, String>> cities = choices.getOrDefault("cities", List.of()).stream()
+                .map(Choice::label)
                 .filter(value -> !isBlank(value))
                 .collect(Collectors.toMap(
-                        this::normalizeCity,
+                        ContactLabels::normalizeCity,
                         value -> toTitleCase(value.trim()),
                         (existing, replacement) -> existing,
                         LinkedHashMap::new
@@ -259,30 +242,65 @@ public class DatabaseController {
                 ))
                 .toList();
 
-        List<String> industries = industryScopedDatabases
-                .map(database -> industryFilterLabel(database.getCompany() != null ? database.getCompany().getIndustry() : null))
+        List<String> industries = choices.getOrDefault("industries", List.of()).stream()
+                .map(choice -> industryFilterLabel(choice.label()))
                 .filter(value -> !value.isBlank())
-                .collect(Collectors.toMap(this::normalizeIndustry, value -> value,
+                .collect(Collectors.toMap(ContactLabels::normalizeIndustry, value -> value,
                         (existing, replacement) -> existing, LinkedHashMap::new))
                 .values().stream()
                 .sorted(String::compareToIgnoreCase)
                 .toList();
 
-        List<String> positionLevels = positionScopedDatabases
-                .map(database -> database.getPositionLevel() != null ? safe(database.getPositionLevel().getValue()).trim() : "")
-                .filter(value -> !value.isBlank())
+        List<String> positionLevels = choices.getOrDefault("positionLevels", List.of()).stream()
+                .map(Choice::label)
+                .filter(value -> !isBlank(value))
                 .distinct()
                 .sorted(String::compareToIgnoreCase)
                 .toList();
 
         return ResponseEntity.ok(Map.of(
                 "cities", cities,
-                "groups", groups,
-                "companies", companies,
-                "branches", branches,
+                "groups", namedChoices(choices, "groups"),
+                "companies", namedChoices(choices, "companies"),
+                "branches", namedChoices(choices, "branches"),
                 "industries", industries,
-                "positionLevels", positionLevels
-        ));
+                "positionLevels", positionLevels));
+    }
+
+    private List<Map<String, Object>> namedChoices(Map<String, List<Choice>> choices, String name) {
+        return choices.getOrDefault(name, List.of()).stream()
+                .sorted(Comparator.comparing(option -> safe(option.label()).toLowerCase(Locale.ROOT)))
+                .map(option -> option.companyId() == null
+                        ? Map.<String, Object>of("id", option.id(), "name", safe(option.label()))
+                        : Map.<String, Object>of("id", option.id(), "companyId", option.companyId(), "name", safe(option.label())))
+                .toList();
+    }
+
+    private Map<String, List<Choice>> localOptions(String search, Long groupId, Long companyId, Long branchId,
+                                                    String positionLevel, String industry, String city, String tab, String destination) {
+        var visible = DatabaseSearchRow.searchContacts(databaseRepository.findVisibleSearchRows()).stream()
+                .filter(database -> matchesDestination(database, destination));
+        List<Database> matches = searchDatabases(visible, search, tab, destination).toList();
+        var groupScopedDatabases = filterDatabases(matches.stream(), null, companyId, branchId, positionLevel, industry, city);
+        var companyScopedDatabases = filterDatabases(matches.stream(), groupId, null, branchId, positionLevel, industry, city);
+        var branchScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, null, positionLevel, industry, city);
+        var cityScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, positionLevel, industry, null);
+        var industryScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, positionLevel, null, city);
+        var positionScopedDatabases = filterDatabases(matches.stream(), groupId, companyId, branchId, null, industry, city);
+
+        return Map.of(
+                "groups", groupScopedDatabases.map(Database::getCompany).filter(java.util.Objects::nonNull)
+                        .map(Company::getGroup).filter(java.util.Objects::nonNull)
+                        .map(g -> new Choice(g.getId(), null, g.getName())).distinct().toList(),
+                "companies", companyScopedDatabases.map(Database::getCompany).filter(java.util.Objects::nonNull)
+                        .map(c -> new Choice(c.getId(), null, c.getName())).distinct().toList(),
+                "branches", branchScopedDatabases.map(Database::getBranch).filter(java.util.Objects::nonNull)
+                        .map(b -> new Choice(b.getId(), b.getCompanyId(), b.getName())).distinct().toList(),
+                "cities", cityScopedDatabases.map(d -> new Choice(null, null, contactCity(d))).distinct().toList(),
+                "industries", industryScopedDatabases.map(Database::getCompany).filter(java.util.Objects::nonNull)
+                        .map(c -> new Choice(null, null, c.getIndustry())).distinct().toList(),
+                "positionLevels", positionScopedDatabases.map(Database::getPositionLevel).filter(java.util.Objects::nonNull)
+                        .map(p -> new Choice(null, null, p.getValue())).distinct().toList());
     }
 
     private Stream<Database> searchVisibleDatabases(String search, String tab, String destination) {
@@ -1154,18 +1172,15 @@ public class DatabaseController {
         };
     }
 
-    private Map<String, Object> databaseAnalytics(List<Database> databases, String destination) {
-        long dirty = 0;
+    private Map<String, Object> databaseAnalytics(Page page) {
         Map<String, Long> counts = new LinkedHashMap<>();
         Map<String, String> labels = new LinkedHashMap<>();
-        for (Database database : databases) {
-            if (isIncompleteForDestination(database, destination)) dirty++;
-            String label = industryFilterLabel(DatabaseDestination.isExact(database.getDatabaseDestination(), DatabaseDestination.PARTICIPANT)
-                    ? database.getOrganizationIndustry() : database.getCompany() != null ? database.getCompany().getIndustry() : null);
+        for (var bucket : page.industries().entrySet()) {
+            String label = industryFilterLabel(bucket.getKey());
             if (label.isBlank()) label = "Belum diisi";
             String key = label.toLowerCase(Locale.ROOT);
             if (key.equals("lainnya")) label = "Lainnya";
-            counts.merge(key, 1L, Long::sum);
+            counts.merge(key, bucket.getValue(), Long::sum);
             labels.merge(key, label, (first, second) -> first.compareTo(second) <= 0 ? first : second);
         }
 
@@ -1188,7 +1203,7 @@ public class DatabaseController {
         List<Map<String, Object>> industries = displayed.entrySet().stream()
                 .map(entry -> Map.<String, Object>of("name", entry.getKey(), "count", entry.getValue()))
                 .toList();
-        return Map.of("total", databases.size(), "clean", databases.size() - dirty, "dirty", dirty,
+        return Map.of("total", page.total(), "clean", page.total() - page.dirty(), "dirty", page.dirty(),
                 "industries", industries, "otherIndustries", otherIndustries);
     }
 
@@ -1224,33 +1239,6 @@ public class DatabaseController {
         return isBlank(database.getCompany() != null ? database.getCompany().getWebsite() : null);
     }
 
-    private String normalizeIndustry(String value) {
-        return industryFilterLabel(value).toLowerCase(Locale.ROOT);
-    }
-
-    private String industryFilterLabel(String value) {
-        String label = safe(value).replaceAll("(?U)\\s+", " ").trim()
-                .replaceAll("\\s*/\\s*", "/");
-        // Read-time aliases only: never reclassify ambiguous industries or update stored data.
-        return switch (label.toLowerCase(Locale.ROOT)) {
-            case "financial service", "financial services",
-                    "financial services (banking/insurance/multifinance/fintech)" -> "Financial Services (Banking / Insurance / Multifinance / Fintech)";
-            case "telecommunication", "telecommunications" -> "Telecommunication";
-            case "mining/oil/gas" -> "Mining/Oil/Gas";
-            case "manufacturing", "manufaktur" -> "Manufacturing";
-            default -> label;
-        };
-    }
-
-    private String normalizeCity(String value) {
-        return safe(value)
-                .trim()
-                .toUpperCase(Locale.ROOT)
-                .replaceFirst("^(KABUPATEN|KOTA ADMINISTRASI|KOTA)\\s+", "")
-                .replaceAll("[^A-Z0-9]+", " ")
-                .replaceAll("\\s+", " ")
-                .trim();
-    }
 
     private String toTitleCase(String value) {
         String normalized = safe(value).trim().replaceAll("\\s+", " ");

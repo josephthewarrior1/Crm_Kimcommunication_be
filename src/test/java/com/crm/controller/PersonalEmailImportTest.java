@@ -41,7 +41,7 @@ class PersonalEmailImportTest {
 
     @BeforeEach void setup() {
         when(databases.tryLockImportDestination(anyInt())).thenReturn(true);
-        when(databases.findForExcelImport(any(DatabaseDestination.class))).thenAnswer(call -> databases.findAll());
+        ExcelReaderFixture.install(controller, databases);
         var security = mock(SecurityHelper.class);
         var user = AppUser.builder().id(1L).build();
         when(security.getAuthenticatedUser("test")).thenReturn(user);

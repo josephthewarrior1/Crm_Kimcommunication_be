@@ -1,0 +1,16 @@
+[Unit]
+Description=Check the opted-in TAGTOG CRM API after an out-of-memory exit
+After=docker.service tagtog-move-live-crm-20261210.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/tagtog-crm-oom-recovery.py --recover
+StateDirectory=tagtog-crm-oom-recovery
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=/run/lock
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+TimeoutStartSec=4min

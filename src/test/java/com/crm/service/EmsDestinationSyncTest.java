@@ -30,7 +30,7 @@ class EmsDestinationSyncTest {
         ReflectionTestUtils.setField(service,"companyRepository",companies);
         ReflectionTestUtils.setField(service,"eventParticipantRepository",participants);
         ReflectionTestUtils.setField(service,"eventParticipantActivityRepository",activities);
-        when(databases.findAll()).thenReturn(contacts);
+        EmsReaderFixture.use(service, databases, contacts);
         when(databases.save(any())).thenAnswer(call -> {
             Database value=call.getArgument(0);
             if(value.getId()==null){value.setId(ids.incrementAndGet());contacts.add(value);} return value;

@@ -24,6 +24,11 @@ public final class ContactEmailCategory {
 
     private ContactEmailCategory() {}
 
+    /** Shared by the contact completeness calculation in PostgreSQL. */
+    public static Set<String> personalDomains() {
+        return PERSONAL_DOMAINS;
+    }
+
     public static boolean isValidEmail(String email) {
         return email != null && EMAIL.matcher(email.trim()).matches();
     }

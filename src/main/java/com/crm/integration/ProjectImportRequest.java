@@ -32,7 +32,7 @@ record ProjectImportRequest(UUID sourceDatasetId, long sourceProjectId, String n
         LocalDate start = date(body.get("dateStart")), end = date(body.get("dateEnd"));
         if (start != null && end != null && start.isAfter(end)) throw invalid("The project end precedes its start.");
         String destination = body.path("destination").asText("");
-        if (!Set.of("COMPANY", "PARTICIPANT").contains(destination)) throw invalid("Choose an event type.");
+        if (!Set.of("COMPANY", "PARTICIPANT", "AUTO").contains(destination)) throw invalid("Choose an event type.");
         String state = body.path("expectedState").asText("");
         if (applying && !state.matches("[0-9a-f]{64}")) throw invalid("Preview this project before confirming.");
         return new ProjectImportRequest(dataset, id.longValue(), name, addOn, start, end, destination, applying ? state : null);

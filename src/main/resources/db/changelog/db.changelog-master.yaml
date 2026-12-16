@@ -9,6 +9,8 @@ databaseChangeLog:
       file: db/changelog/changes/changelog-crm-reminders.yml
   - include:
       file: db/changelog/changes/changelog-crm-seed-admin.yml
+      # A dedicated TAGTOG workspace receives its first admin via IAM provisioning.
+      contextFilter: "!tagtog-empty-office"
   - include:
       file: db/changelog/changes/changelog-crm-postal-code.yml
   - include:

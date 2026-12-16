@@ -27,6 +27,66 @@ public class TagtogStaffProvisionController {
         return ResponseEntity.ok().header("Cache-Control", "no-store").body(accounts.profileReadiness(subject));
     }
 
+    @GetMapping("/api/tagtog/admin/links/{subject}/role")
+    public ResponseEntity<TagtogAccountManagementService.StaffRole> staffRole(@PathVariable String subject,
+            @RequestHeader(value="Authorization", required=false) String authorization,
+            @RequestParam Map<String,String> query) {
+        TagtogRoleManagementService.positiveId(subject);
+        if (!query.isEmpty()) throw invalidRole();
+        iam.staffRoleActor(authorization, subject, false);
+        owner.verify();
+        return ResponseEntity.ok().header("Cache-Control", "no-store").body(accounts.staffRole(subject));
+    }
+
+    @PutMapping("/api/tagtog/admin/links/{subject}/role")
+    public ResponseEntity<TagtogAccountManagementService.StaffRole> updateStaffRole(@PathVariable String subject,
+            @RequestHeader(value="Authorization", required=false) String authorization,
+            @RequestParam Map<String,String> query, @RequestBody(required=false) JsonNode body) {
+        TagtogRoleManagementService.positiveId(subject);
+        Role role = requestedStaffRole(query, body);
+        long actor = iam.staffRoleActor(authorization, subject, true);
+        owner.verify();
+        return ResponseEntity.ok().header("Cache-Control", "no-store")
+                .body(accounts.updateStaffRole(subject, actor, role, body.get("version").textValue()));
+    }
+
+    @GetMapping("/api/tagtog/office/staff/{subject}/role")
+    public ResponseEntity<TagtogAccountManagementService.StaffRole> officeStaffRole(@PathVariable String subject,
+            @RequestHeader(value="Authorization", required=false) String authorization,
+            @RequestParam Map<String,String> query) {
+        TagtogRoleManagementService.positiveId(subject);
+        if (!query.isEmpty()) throw invalidRole();
+        iam.officeStaffRoleActor(authorization, subject, false);
+        owner.verify();
+        return ResponseEntity.ok().header("Cache-Control", "no-store").body(accounts.officeStaffRole(subject));
+    }
+
+    @PutMapping("/api/tagtog/office/staff/{subject}/role")
+    public ResponseEntity<TagtogAccountManagementService.StaffRole> updateOfficeStaffRole(@PathVariable String subject,
+            @RequestHeader(value="Authorization", required=false) String authorization,
+            @RequestParam Map<String,String> query, @RequestBody(required=false) JsonNode body) {
+        TagtogRoleManagementService.positiveId(subject);
+        Role role = requestedStaffRole(query, body);
+        long actor = iam.officeStaffRoleActor(authorization, subject, true);
+        owner.verify();
+        return ResponseEntity.ok().header("Cache-Control", "no-store")
+                .body(accounts.updateOfficeStaffRole(subject, actor, role, body.get("version").textValue()));
+    }
+
+    private static Role requestedStaffRole(Map<String,String> query, JsonNode body) {
+        if (!query.isEmpty() || body == null || !body.isObject() || body.size() != 2
+                || !body.path("version").isTextual() || !body.path("version").asText().matches("[a-f0-9]{64}")) {
+            throw invalidRole();
+        }
+        String role = body.path("role").textValue();
+        if (!TagtogAccountManagementService.supportsStaffRole(role)) throw invalidRole();
+        return Role.valueOf(role);
+    }
+
+    private static TagtogException invalidRole() {
+        return new TagtogException(422, "CRM_STAFF_ROLE_INVALID", "Select an available CRM role and use the current version");
+    }
+
     @PostMapping("/api/tagtog/admin/links/{subject}/provision")
     public Map<String,Object> provision(@PathVariable String subject,
             @RequestHeader(value="Authorization", required=false) String authorization,
@@ -38,7 +98,7 @@ public class TagtogStaffProvisionController {
             if (!body.isObject() || body.size() != 1) throw invalid();
             if (body.has("initialRole")) {
                 String role = body.path("initialRole").textValue();
-                if (!"USER".equals(role) && !"MANAGER".equals(role) && !"ADMIN".equals(role)) throw invalid();
+                if (!TagtogAccountManagementService.supportsStaffRole(role)) throw invalid();
                 initialRole = Role.valueOf(role);
             } else {
                 JsonNode existing = body.path("existingUserId");
@@ -56,13 +116,16 @@ public class TagtogStaffProvisionController {
             @RequestHeader(value="Authorization", required=false) String authorization,
             @RequestParam Map<String,String> query, @RequestBody(required=false) JsonNode body) {
         TagtogRoleManagementService.positiveId(subject);
-        if (!query.isEmpty() || (body != null && (!body.isObject() || !body.isEmpty()))) {
-            throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select only the office staff account");
+        String role = body == null || body.isObject() && body.isEmpty()
+                ? Role.MANAGER.name() : body.path("initialRole").textValue();
+        if (!query.isEmpty() || (body != null && (!body.isObject() || body.size() > 1))
+                || !TagtogAccountManagementService.supportsOfficeStaffRole(role)) {
+            throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select a CRM client or office PIC role");
         }
         var identity = iam.crmOfficeStaff(authorization, subject);
         owner.verify();
         return ResponseEntity.ok().header("Cache-Control", "no-store")
-                .body(accounts.onboard(subject, identity, null, Role.MANAGER));
+                .body(accounts.onboard(subject, identity, null, Role.valueOf(role)));
     }
 
     private static TagtogException invalid() {

@@ -43,6 +43,23 @@ public class TagtogAccountManagementService {
     private record OnboardLink(long nativeId, boolean suspended, String revision) {}
     private record Snapshot(Account document, Link link, List<Native> available) {}
 
+    public record RoleOption(String code, String label) {}
+    public record StaffRole(String subject, String state, String role, String version, List<RoleOption> options) {}
+    private static final List<RoleOption> STAFF_ROLES = List.of(
+            new RoleOption(Role.USER.name(), "User klien"),
+            new RoleOption(Role.MANAGER.name(), "PIC kantor"),
+            new RoleOption(Role.ADMIN.name(), "Admin CRM"));
+    private static final List<RoleOption> OFFICE_STAFF_ROLES = STAFF_ROLES.stream()
+            .filter(option -> supportsOfficeStaffRole(option.code())).toList();
+
+    static boolean supportsStaffRole(String code) {
+        return STAFF_ROLES.stream().anyMatch(option -> option.code().equals(code));
+    }
+
+    static boolean supportsOfficeStaffRole(String code) {
+        return Role.USER.name().equals(code) || Role.MANAGER.name().equals(code);
+    }
+
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Account read(String auth, String company, String actor, String subject, String encodedEmail) {
         authorize(auth, company, actor, subject);
@@ -140,6 +157,93 @@ public class TagtogAccountManagementService {
         return onboardResult(subject, id, false);
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public StaffRole staffRole(String subject) {
+        return readStaffRole(subject, false);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public StaffRole officeStaffRole(String subject) {
+        return readStaffRole(subject, true);
+    }
+
+    private StaffRole readStaffRole(String subject, boolean office) {
+        OnboardLink link = onboardLink(subject, false);
+        return roleDocument(subject, link, link == null ? List.of() : nativeRoles(link.nativeId()), office);
+    }
+
+    private StaffRole roleDocument(String subject, OnboardLink link, List<String> roles, boolean office) {
+        // Match the effective role shown by the native CRM user list for imported multi-role profiles.
+        String effective = List.of(Role.ADMIN, Role.MANAGER, Role.USER).stream().map(Role::name)
+                .filter(roles::contains).findFirst().orElse(null);
+        String state;
+        if (link == null) state = "missing";
+        else if (link.revision() == null || link.revision().isBlank()
+                || !roles.stream().allMatch(TagtogAccountManagementService::supportsStaffRole)) {
+            state = "conflict";
+            effective = null;
+        } else if (link.suspended() || roles.isEmpty()) state = "inactive";
+        else state = "ready";
+        String version = snapshotVersion("crm-staff-role-v1", config.issuer, config.companyId, subject, link, roles);
+        if (office && roles.contains(Role.ADMIN.name())) {
+            return new StaffRole(subject, "conflict", Role.ADMIN.name(), version, List.of());
+        }
+        return new StaffRole(subject, state, effective, version, office ? OFFICE_STAFF_ROLES : STAFF_ROLES);
+    }
+
+    @Transactional
+    public StaffRole updateStaffRole(String subject, long actor, Role role, String version) {
+        return changeStaffRole(subject, actor, role, version, false);
+    }
+
+    @Transactional
+    public StaffRole updateOfficeStaffRole(String subject, long actor, Role role, String version) {
+        return changeStaffRole(subject, actor, role, version, true);
+    }
+
+    private StaffRole changeStaffRole(String subject, long actor, Role role, String version, boolean office) {
+        if (actor <= 0 || actor == TagtogRoleManagementService.positiveId(subject)) {
+            throw new TagtogException(403, "CRM_SELF_MANAGEMENT_DENIED", "Select a company staff member");
+        }
+        // Serialize competing demotions and link lifecycle changes before locking the target.
+        db.query("SELECT pg_advisory_xact_lock(185109003, 1)", rs -> {});
+        OnboardLink link = onboardLink(subject, true);
+        if (link == null) throw staffLinkConflict();
+        long id = link.nativeId();
+        List<String> roles = nativeRoles(id, true);
+        // Check the locked native role set, even when another administrator promoted the target since GET.
+        if (office && (!supportsOfficeStaffRole(role.name()) || roles.contains(Role.ADMIN.name()))) {
+            throw new TagtogException(403, "CRM_OFFICE_ROLE_PROTECTED", "Only a TAGTOG super administrator can change CRM administrator access");
+        }
+        StaffRole current = roleDocument(subject, link, roles, office);
+        if (!current.version().equals(version)) throw stale();
+        if (!"ready".equals(current.state())) throw staffLinkConflict();
+        if (role.name().equals(current.role())) return current;
+        if (roles.contains(Role.ADMIN.name())) {
+            var others = db.queryForList("""
+                    SELECT l.crm_user_id FROM public.tagtog_identity_links l
+                    JOIN public.user_roles r ON r.user_id = l.crm_user_id
+                    WHERE l.issuer=? AND l.crm_user_id<>? AND l.management_suspended=false
+                      AND l.link_version IS NOT NULL AND l.link_version<>'' AND r.role='ADMIN'
+                    ORDER BY l.crm_user_id LIMIT 1 FOR UPDATE
+                    """, Long.class, config.issuer, id);
+            if (others.isEmpty()) {
+                throw new TagtogException(409, "CRM_LAST_ADMIN", "Assign another active CRM administrator first");
+            }
+        }
+        // The link stays attached. Rotate its revision so sessions containing old permissions cannot continue.
+        String revision = UUID.randomUUID().toString();
+        if (db.update("""
+                UPDATE public.tagtog_identity_links SET link_version=?, updated_at=CURRENT_TIMESTAMP
+                WHERE issuer=? AND subject=? AND crm_user_id=? AND link_version=? AND management_suspended=false
+                """, revision, config.issuer, subject, id, link.revision()) != 1) throw stale();
+        if (db.update("DELETE FROM public.user_roles WHERE user_id=?", id) != roles.size()) throw stale();
+        db.update("INSERT INTO public.user_roles(user_id,role) VALUES (?,?)", id, role.name());
+        db.update("INSERT INTO public.tagtog_crm_account_changes(issuer,subject,native_id,actor_subject,action) VALUES (?,?,?,?,?)",
+                config.issuer, subject, id, actor, "role");
+        return roleDocument(subject, new OnboardLink(id, false, revision), List.of(role.name()), office);
+    }
+
     public record ProfileReadiness(String subject, long companyId, boolean linked, boolean ready, boolean canManageSettings) {}
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -161,11 +265,15 @@ public class TagtogAccountManagementService {
     }
 
     private List<String> nativeRoles(long id) {
+        return nativeRoles(id, false);
+    }
+
+    private List<String> nativeRoles(long id, boolean lock) {
         return db.queryForList("""
                 SELECT r.role FROM public.user_roles r
                 JOIN public.app_users u ON u.id=r.user_id
                 WHERE u.id=? ORDER BY r.role
-                """, String.class, id);
+                """ + (lock ? " FOR UPDATE" : ""), String.class, id);
     }
 
     private Map<String, Object> onboardResult(String subject, long id, boolean suspended) {
@@ -225,13 +333,7 @@ public class TagtogAccountManagementService {
                 (rs, n) -> new Native(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4)), email);
         Long history = db.queryForObject("SELECT COALESCE(max(id),0) FROM public.tagtog_crm_account_changes WHERE issuer=? AND subject=?",
                 Long.class, config.issuer, subject);
-        String version;
-        try {
-            String data = JSON.writeValueAsString(new Object[]{config.roleManagementDatasetId,config.issuer,subject,email,history,link,available});
-            version = HexFormat.of().formatHex(TagtogRoleManagementService.hash(data));
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Invalid CRM account snapshot", e);
-        }
+        String version = snapshotVersion(config.roleManagementDatasetId, config.issuer, subject, email, history, link, available);
         if (link == null) {
             List<Option> candidates = new ArrayList<>();
             candidates.add(new Option("none", "Pilih akun CRM"));
@@ -251,6 +353,14 @@ public class TagtogAccountManagementService {
                 new Field("username","Username CRM","text",null,255,null),
                 new Field("enabled","Akses akun CRM aktif","toggle",null,null,"Menonaktifkan akses mempertahankan peran, kontak, dan event."));
         return new Snapshot(new Account(true,version,fields,Map.of("accountAction","keep","username",link.user().username(),"enabled",!link.suspended())),link,available);
+    }
+
+    private static String snapshotVersion(Object... fields) {
+        try {
+            return HexFormat.of().formatHex(TagtogRoleManagementService.hash(JSON.writeValueAsString(fields)));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Invalid CRM account snapshot", e);
+        }
     }
 
     private static Field select(String key, String label, List<Option> options) {

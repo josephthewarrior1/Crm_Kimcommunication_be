@@ -13,6 +13,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.UUID;
 
 @Service
@@ -46,17 +47,51 @@ public class ProjectImportService {
             // Share the office lock with the traditional full connector, including first-bind races.
             db.execute("SELECT pg_advisory_xact_lock(18447," + Long.hashCode(scope.companyId()) + ")");
         }
-        var links = db.queryForList("SELECT event_id FROM public.tagtog_crm_project_links " +
+        boolean automatic = "AUTO".equals(req.destination());
+        var links = db.queryForList("SELECT event_id,crm_dataset_id FROM public.tagtog_crm_project_links " +
                 "WHERE company_id=? AND pms_dataset_id=? AND pms_project_id=?",
                 scope.companyId(), scope.pmsDatasetId(), req.sourceProjectId());
-        if (!links.isEmpty()) throw conflict("This project already has a full sync link. Open its linked CRM event.");
+        if (!links.isEmpty() && !automatic) throw conflict("This project already has a full sync link. Open its linked CRM event.");
         var events = db.query("""
                 SELECT id,pms_import_dataset_id,pms_import_hash,name,date_start,date_end,sync_destination,notes,pms_import_add_on
                 FROM public.events WHERE pms_event_id=?
                 """ + (apply ? " FOR UPDATE" : ""), Event::read, req.sourceProjectId());
         if (events.size() > 1) throw conflict("Multiple events claim this project.");
         Event event = events.isEmpty() ? null : events.get(0);
-        String desired = hash(req.name(), req.dateStart(), req.dateEnd(), req.destination());
+        if (event != null) checkAccess(actor, event.id());
+        if (!links.isEmpty()) {
+            var link = links.get(0);
+            if (links.size() != 1 || !scope.datasetId().equals(link.get("crm_dataset_id")) ||
+                    !(link.get("event_id") instanceof Number id) || id.longValue() <= 0 ||
+                    event != null && (event.id() != id.longValue() ||
+                            event.source() != null && !scope.pmsDatasetId().equals(event.source())))
+                throw conflict("Hubungan event CRM dan proyek PMS berbeda. Periksa sumber event.");
+            checkAccess(actor, id.longValue());
+            // The three-way connector owns this event. A PMS-only sync must not alter its snapshot.
+            return existing(scope, req, actor, id.longValue(), apply);
+        }
+        if (automatic) {
+            if (event != null && !db.queryForList("SELECT event_id FROM public.tagtog_crm_project_links WHERE company_id=? AND event_id=?",
+                    scope.companyId(), event.id()).isEmpty())
+                throw conflict("Event CRM sudah terhubung ke sumber lain.");
+            if (event == null || !req.name().equals(event.name())) {
+                Long observed = matchingLegacyEvent(req, event, actor);
+                if (observed != null) {
+                    return existing(scope, req, actor, observed, apply);
+                }
+            }
+            // A legacy ID is not proof of the dataset. Recognize an exact copy without adopting it.
+            if (event != null && event.source() == null && event.hash() == null) {
+                if (req.name().strip().replaceAll("\\s+", " ").equalsIgnoreCase(event.name().strip().replaceAll("\\s+", " "))
+                        && Objects.equals(event.start(), req.dateStart()) && Objects.equals(event.end(), req.dateEnd())
+                        && packageNotes(event.notes(), req.addOn()).equals(event.notes()))
+                    return existing(scope, req, actor, event.id(), apply);
+                throw conflict("Data event lama berbeda dari proyek PMS. Periksa pemetaan sebelum sinkronisasi.");
+            }
+        }
+        // AUTO is a request mode, never a stored destination. Choose an event type in CRM before EMS import.
+        String destination = automatic ? (event == null ? null : event.destination()) : req.destination();
+        String desired = hash(req.name(), req.dateStart(), req.dateEnd(), destination);
         String oldNotes = event == null ? null : event.notes();
         String previousAddOn = event == null ? null : event.addOn();
         boolean addOnChanged = !req.addOn().equals(previousAddOn);
@@ -65,15 +100,15 @@ public class ProjectImportService {
         Long eventId = null;
         if (event != null) {
             eventId = event.id();
-            if (!ProjectConnectorEventService.canSyncEvent(actor, eventId))
-                throw new TagtogException(403, "PROJECT_IMPORT_EVENT_DENIED", "You do not have access to the linked CRM event.");
             if (!scope.pmsDatasetId().equals(event.source()))
                 throw conflict("An existing binding has a different or unverified PMS dataset.");
-            if (!req.destination().equals(event.destination()))
+            if (!Objects.equals(destination, event.destination()))
                 throw conflict("This CRM event keeps its original event type.");
-            if (!hash(event.name(), event.start(), event.end(), event.destination()).equals(event.hash()))
+            String current = hash(event.name(), event.start(), event.end(), event.destination());
+            // Classifying a previously unclassified event in CRM is not a change to the PMS source.
+            if (!current.equals(event.hash()) && !hash(event.name(), event.start(), event.end(), null).equals(event.hash()))
                 throw conflict("The imported CRM fields have been edited. Review the local event before importing again.");
-            action = desired.equals(event.hash()) && !addOnChanged ? "EXISTING" : "UPDATE";
+            action = desired.equals(current) && !addOnChanged ? "EXISTING" : "UPDATE";
         }
         String state = hash(scope.companyId(), scope.datasetId(), req.sourceDatasetId(), req.sourceProjectId(),
                 actor.getId(), desired, req.addOn(), eventId, oldNotes, previousAddOn, event == null ? null : event.hash());
@@ -87,7 +122,7 @@ public class ProjectImportService {
                         INSERT INTO public.events(name,event_type,date_start,date_end,target_participants,sync_destination,
                             pms_event_id,pms_import_dataset_id,pms_import_hash,notes,pms_import_add_on,created_at,updated_at)
                         VALUES (?,'other',?,?,0,?,?,?,?,?,?,LOCALTIMESTAMP,LOCALTIMESTAMP) RETURNING id
-                        """, Long.class, req.name(), req.dateStart(), req.dateEnd(), req.destination(),
+                        """, Long.class, req.name(), req.dateStart(), req.dateEnd(), destination,
                         req.sourceProjectId(), req.sourceDatasetId(), desired, notes, req.addOn());
                 if (actor.getRoles().contains(Role.MANAGER) && !actor.getRoles().contains(Role.ADMIN)) {
                     db.update("INSERT INTO public.user_allowed_events(user_id,event_id) VALUES (?,?)", actor.getId(), eventId);
@@ -102,6 +137,45 @@ public class ProjectImportService {
         if (apply) audit.recordSync(actor, eventId, AuditLogService.SyncSource.PMS,
                 "CREATE".equals(action) ? 1 : 0, "UPDATE".equals(action) ? 1 : 0, "EXISTING".equals(action) ? 1 : 0, 0, 0);
         return new Review(scope.companyId(), scope.datasetId(), req.sourceProjectId(), eventId, req.destination(), action, state);
+    }
+
+    private static void checkAccess(AppUser actor, long eventId) {
+        if (!ProjectConnectorEventService.canSyncEvent(actor, eventId))
+            throw new TagtogException(403, "PROJECT_IMPORT_EVENT_DENIED", "You do not have access to the linked CRM event.");
+    }
+
+    // A name on its own is never a binding. Two hits are enough to reject an ambiguous match.
+    private Long matchingLegacyEvent(ProjectImportRequest req, Event event, AppUser actor) {
+        var matches = db.queryForList("""
+                SELECT id, notes, (date_start=? AND date_end=?) AS matching_dates,
+                    (pms_event_id IS NULL AND pms_import_dataset_id IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM public.tagtog_crm_project_links l WHERE l.event_id=e.id)) AS legacy
+                FROM public.events e
+                WHERE lower(btrim(regexp_replace(name,'[[:space:]]+',' ','g'))) =
+                      lower(btrim(regexp_replace(?,'[[:space:]]+',' ','g')))
+                  AND id <> ? LIMIT 2
+                """, req.dateStart(), req.dateEnd(), req.name(), event == null ? 0L : event.id());
+        if (matches.isEmpty()) return null;
+        var row = matches.get(0);
+        if (event == null && matches.size() == 1 && Boolean.TRUE.equals(row.get("legacy"))
+                && row.get("id") instanceof Number id) {
+            checkAccess(actor, id.longValue());
+            if (req.dateStart() == null || req.dateEnd() == null || row.get("matching_dates") == null)
+                throw conflict("Event CRM dengan nama yang sama sudah ada. Lengkapi tanggal mulai dan selesai di PMS dan CRM.");
+            if (!Boolean.TRUE.equals(row.get("matching_dates")))
+                throw conflict("Event CRM dengan nama yang sama memiliki tanggal berbeda dari proyek PMS. Periksa jadwal di kedua aplikasi.");
+            if (!(row.get("notes") instanceof String notes) || !packageNotes(notes, req.addOn()).equals(notes))
+                throw conflict("Event CRM dengan nama dan tanggal yang sama sudah ada. Periksa Add-on PMS karena paket di CRM berbeda atau belum tercatat.");
+            return id.longValue();
+        }
+        throw conflict("Nama sudah digunakan event CRM lain. Periksa pemetaan proyek PMS.");
+    }
+
+    private Review existing(ProjectConnectorConfig.ImportScope scope, ProjectImportRequest req, AppUser actor, long id, boolean apply) {
+        String state = hash(scope.companyId(), scope.datasetId(), req.sourceDatasetId(), req.sourceProjectId(),
+                actor.getId(), req.name(), req.dateStart(), req.dateEnd(), req.addOn(), id, "EXISTING");
+        if (apply && !state.equals(req.expectedState())) throw conflict("The preview changed. Review this project again.");
+        return new Review(scope.companyId(), scope.datasetId(), req.sourceProjectId(), id, req.destination(), "EXISTING", state);
     }
 
     static String packageNotes(String existing, String addOn) {

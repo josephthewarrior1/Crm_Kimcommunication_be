@@ -92,8 +92,18 @@ class TagtogOfficeStaffProvisionTest {
         verify(accounts).onboard("41", identity, null, Role.MANAGER);
     }
 
-    @Test void rejectsRoleCandidateAndQueryParametersBeforeAnyIamCall() throws Exception {
-        for (String body : List.of("{\"initialRole\":\"ADMIN\"}", "{\"existingUserId\":22}", "[]", "null")) {
+    @Test void acceptsOnlyOrdinaryInitialRolesAndNeverAcceptsAChosenNativeId() {
+        var identity = new TagtogIamClient.StaffIdentity(5, "qa.staff@office.example.test", "QA Staff");
+        for (Role role : List.of(Role.USER, Role.MANAGER)) {
+            api.provisionOfficeStaff("41", AUTH, Map.of(), json.createObjectNode().put("initialRole", role.name()));
+            verify(accounts).onboard("41", identity, null, role);
+        }
+    }
+
+    @Test void rejectsAdminRoleCandidateAndQueryParametersBeforeAnyIamCall() throws Exception {
+        for (String body : List.of("{\"initialRole\":\"ADMIN\"}", "{\"existingUserId\":22}", "[]", "null",
+                "{\"initialRole\":\"USER\",\"existingUserId\":22}", "{\"initialRole\":\"SUPER_ADMIN\"}",
+                "{\"initialRole\":null}", "{\"initialRole\":true}", "{\"role\":\"MANAGER\"}")) {
             var input = json.readTree(body);
             assertEquals(400, assertThrows(TagtogException.class,
                     () -> api.provisionOfficeStaff("41", AUTH, Map.of(), input)).status);
@@ -142,13 +152,20 @@ class TagtogOfficeStaffProvisionTest {
         assertDenied("41", AUTH, 503);
     }
 
-    @Test void filterLetsOnlyExactOfficePostUseDedicatedIamAuthentication() throws Exception {
+    @Test void filterLetsOnlyExactOfficeOperationsUseDedicatedIamAuthentication() throws Exception {
         var nativeSessions = mock(TagtogService.class);
         var filter = new TagtogAccessFilter(config, nativeSessions, json);
         var exact = new MockHttpServletRequest("POST", PATH);
         var chain = new MockFilterChain();
         filter.doFilter(exact, new MockHttpServletResponse(), chain);
         assertSame(exact, chain.getRequest());
+        String rolePath = PATH.replace("/provision", "/role");
+        for (String method : List.of("GET", "PUT")) {
+            var role = new MockHttpServletRequest(method, rolePath);
+            var roleChain = new MockFilterChain();
+            filter.doFilter(role, new MockHttpServletResponse(), roleChain);
+            assertSame(role, roleChain.getRequest());
+        }
         verifyNoInteractions(nativeSessions);
         when(nativeSessions.authorize(isNull(), anyString(), anyString()))
                 .thenThrow(new TagtogException(401, "CRM_LOGIN_REQUIRED", "A CRM session is required"));
@@ -161,6 +178,16 @@ class TagtogOfficeStaffProvisionTest {
         var response = new MockHttpServletResponse();
         filter.doFilter(new MockHttpServletRequest("GET", PATH), response, new MockFilterChain());
         assertEquals(401, response.getStatus());
+        for (String method : List.of("POST", "DELETE", "PATCH")) {
+            var denied = new MockHttpServletResponse();
+            filter.doFilter(new MockHttpServletRequest(method, rolePath), denied, new MockFilterChain());
+            assertEquals(401, denied.getStatus());
+        }
+        for (String invalid : List.of(rolePath + "/", rolePath + "/update",rolePath.replace("/41/", "/0/"))) {
+            var denied = new MockHttpServletResponse();
+            filter.doFilter(new MockHttpServletRequest("PUT", invalid), denied, new MockFilterChain());
+            assertEquals(401, denied.getStatus());
+        }
     }
 
     private void assertDenied(String subject, String authorization, int expectedStatus) {

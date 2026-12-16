@@ -117,11 +117,23 @@ public class TagtogIamClient {
     }
 
     public record StaffIdentity(long actorId, String email, String name) {}
+    private record StaffAccess(long actorId, JsonNode member) {}
 
     public StaffIdentity crmStaff(String authorization, String subject) {
+        var access = staffAccess(authorization, subject, true);
+        return verifiedStaffIdentity(access.actorId(), access.member());
+    }
+
+    // Imported links are keyed by issuer and subject. No profile data is required to manage a role.
+    public long staffRoleActor(String authorization, String subject, boolean writing) {
+        return staffAccess(authorization, subject, writing).actorId();
+    }
+
+    private StaffAccess staffAccess(String authorization, String subject, boolean requireCrm) {
         JsonNode admin = platformAdministrator(authorization);
-        long actor = admin.path("id").asLong(0);
-        if (actor < 1 || String.valueOf(actor).equals(subject)) {
+        JsonNode actor = admin.path("id");
+        if ((!actor.isIntegralNumber() && !actor.isTextual()) || !actor.asText().matches("[1-9][0-9]{0,18}")
+                || actor.asLong(0) < 1 || actor.asText().equals(subject)) {
             throw new TagtogException(403, "CENTRAL_ADMIN_REQUIRED", "Select a company staff member");
         }
         try {
@@ -129,14 +141,13 @@ public class TagtogIamClient {
                     + "/staff-entitlements?companyId=" + config.companyId)).header(HttpHeaders.AUTHORIZATION, authorization)
                     .retrieve().body(JsonNode.class));
             TagtogCompanyScope.requireAccess(config, staff);
-            boolean enabled = false;
-            for (JsonNode app : staff.path("applications")) {
-                if (app.isTextual() && "CRM".equals(app.textValue())) enabled = true;
-            }
-            if (!subject.equals(staff.path("subject").textValue()) || !enabled) {
+            // IAM only returns active, manageable humans in this office. A preview can precede CRM enrollment.
+            JsonNode applications = staff.path("applications");
+            if (!subject.equals(staff.path("subject").textValue()) || !applications.isArray()
+                    || (requireCrm && !includesCrm(applications))) {
                 throw new TagtogException(403, "CRM_STAFF_NOT_ENTITLED", "Staff member has no CRM access");
             }
-            return verifiedStaffIdentity(actor, staff);
+            return new StaffAccess(actor.asLong(), staff);
         } catch (TagtogException ex) { throw ex;
         } catch (RestClientResponseException ex) {
             int status = ex.getStatusCode().value();
@@ -147,6 +158,15 @@ public class TagtogIamClient {
     }
 
     public StaffIdentity crmOfficeStaff(String authorization, String subject) {
+        var access = officeStaffAccess(authorization, subject, true);
+        return verifiedStaffIdentity(access.actorId(), access.member());
+    }
+
+    public long officeStaffRoleActor(String authorization, String subject, boolean writing) {
+        return officeStaffAccess(authorization, subject, writing).actorId();
+    }
+
+    private StaffAccess officeStaffAccess(String authorization, String subject, boolean requireCrm) {
         config.requireEnabled();
         if (authorization == null || !authorization.startsWith("Bearer ")
                 || authorization.length() <= 7 || authorization.length() > 8192) {
@@ -182,17 +202,22 @@ public class TagtogIamClient {
             }
             if (staff == null || !"ACTIVE".equals(staff.path("status").textValue())
                     || !staff.path("officeAdmin").isBoolean() || staff.path("officeAdmin").booleanValue()
+                    || (staff.has("actorType") && !"HUMAN".equals(staff.path("actorType").textValue()))
                     || staff.path("platformAdmin").asBoolean(false)) throw officeStaffDenied();
+            // OfficeDirectory scopes the entire roster. Never accept conflicting per-member scope.
+            if (staff.has("company")) TagtogCompanyScope.requireIdentity(config, staff);
+            if (staff.has("companyId")) TagtogCompanyScope.requireAccess(config, staff);
 
             JsonNode policy = staff.path("packageAccess");
             JsonNode applications = policy.path("applications");
+            // The owner may inspect roles before granting CRM. Writes still require an active grant.
             boolean allowed = switch (policy.path("mode").asText()) {
                 case "FOLLOW_PACKAGE" -> applications.isArray() && applications.isEmpty();
-                case "RESTRICTED" -> includesCrm(applications);
+                case "RESTRICTED" -> applications.isArray() && (!requireCrm || includesCrm(applications));
                 default -> false;
             };
             if (!allowed) throw officeStaffDenied();
-            return verifiedStaffIdentity(actorId.longValue(), staff);
+            return new StaffAccess(actorId.longValue(), staff);
         } catch (TagtogException ex) {
             throw ex;
         } catch (RestClientResponseException ex) {

@@ -28,6 +28,10 @@ class ProjectImportTest {
         return new ProjectImportRequest(scope.pmsDatasetId(), id, name, "Package A", null, null, "COMPANY", proof);
     }
 
+    private ProjectImportRequest auto(long id, String name, String proof) {
+        return new ProjectImportRequest(scope.pmsDatasetId(), id, name, "Package A", null, null, "AUTO", proof);
+    }
+
     @SuppressWarnings("unchecked")
     private void store() {
         when(db.query(anyString(), any(RowMapper.class), anyLong())).thenAnswer(call -> {
@@ -66,6 +70,127 @@ class ProjectImportTest {
         verify(audit).recordSync(admin,1004L,AuditLogService.SyncSource.PMS,0,1,0,0,0);
         verify(db).update(startsWith("UPDATE public.events"), eq("Renamed"), isNull(), isNull(), anyString(), eq("Package: Package A"), eq("Package A"), eq(1004L));
         verify(db,times(2)).queryForObject(contains("INSERT INTO public.events"),eq(Long.class),any(Object[].class));
+    }
+
+    @Test void automaticImportCanBeRepeatedBeforeAndAfterClassificationInCrm() {
+        store();
+        var review = service.review(scope,auto(4,"New",null),admin,false);
+        assertEquals("AUTO", review.destination());
+        assertEquals("CREATE",review.action());
+        assertTrue(events.isEmpty());
+        var req = auto(4,"New",review.expectedState());
+        var made = service.review(scope,req,admin,true);
+        assertEquals("AUTO",made.destination());
+        var event = events.get(4L);
+        assertNull(event.destination());
+        assertEquals("EXISTING",service.review(scope,req,admin,true).action());
+        events.put(4L,new ProjectImportService.Event(event.id(),event.source(),event.hash(),event.name(),
+                event.start(),event.end(),"PARTICIPANT",event.notes(),event.addOn()));
+        assertEquals("EXISTING",service.review(scope,req,admin,true).action());
+        assertEquals(409,assertThrows(TagtogException.class,
+                () -> service.review(scope,request(4,"New",null),admin,false)).status);
+        var renamed = service.review(scope,auto(4,"Renamed",null),admin,false);
+        assertEquals("UPDATE",renamed.action());
+        service.review(scope,auto(4,"Renamed",renamed.expectedState()),admin,true);
+        verify(db,times(1)).queryForObject(contains("INSERT INTO public.events"),eq(Long.class),any(Object[].class));
+        verify(db).update(startsWith("UPDATE public.events"),eq("Renamed"),isNull(),isNull(),anyString(),
+                eq("Package: Package A"),eq("Package A"),eq(event.id()));
+        verify(db,never()).update(contains("SET sync_destination"),any(Object[].class));
+    }
+
+    @Test void automaticImportDoesNotCreateDuplicateAfterNameCollisionOrClaimLegacyRows() {
+        store();
+        var preview = service.review(scope,auto(7,"Old",null),admin,false);
+        when(db.queryForList(contains("regexp_replace"),isNull(LocalDate.class),isNull(LocalDate.class),eq("Old"),eq(0L)))
+                .thenReturn(List.of(Map.of("id",108L)));
+        assertEquals(409,assertThrows(TagtogException.class,
+                () -> service.review(scope,auto(7,"Old",preview.expectedState()),admin,true)).status);
+        events.put(3L,new ProjectImportService.Event(13,null,null,"Launch   Event",null,null,"COMPANY",
+                "Local note | Package: Package A",null));
+        var same = service.review(scope,auto(3,"Launch Event",null),admin,false);
+        assertEquals("EXISTING",same.action());
+        assertEquals(13L,service.review(scope,auto(3,"Launch Event",same.expectedState()),admin,true).eventId());
+        assertEquals(409,assertThrows(TagtogException.class,
+                () -> service.review(scope,auto(3,"Another event",null),admin,false)).status);
+        assertEquals(409,assertThrows(TagtogException.class,
+                () -> service.review(scope,new ProjectImportRequest(scope.pmsDatasetId(),3,"Launch Event","Other",
+                        null,null,"AUTO",null),admin,false)).status);
+        verify(db,never()).update(anyString(),any(Object[].class));
+        verify(db,never()).queryForObject(contains("INSERT INTO public.events"),eq(Long.class),any(Object[].class));
+    }
+
+    @Test void exactUnlinkedLegacyCopyIsReadOnlyAndMustStillMatchAtApply() {
+        store();
+        var start = LocalDate.of(2026,10,20);
+        var end = start.plusDays(1);
+        var copy = Map.<String,Object>of("id",84L,"notes","CRM | Package: Expo","legacy",true,"matching_dates",true);
+        var project = new ProjectImportRequest(scope.pmsDatasetId(),13,"Expo","Expo",start,end,"AUTO",null);
+        when(db.queryForList(contains("regexp_replace"),eq(start),eq(end),eq("Expo"),eq(0L)))
+                .thenReturn(List.of(copy));
+        var preview = service.review(scope,project,admin,false);
+        assertEquals("EXISTING",preview.action());
+        assertEquals(84L,preview.eventId());
+        var confirmed = new ProjectImportRequest(scope.pmsDatasetId(),13,"Expo","Expo",start,end,
+                "AUTO",preview.expectedState());
+        assertEquals(preview,service.review(scope,confirmed,admin,true));
+        var manager = AppUser.builder().id(2L).roles(Set.of(Role.MANAGER)).allowedEventIds(Set.of(77L)).build();
+        assertEquals(403,assertThrows(TagtogException.class,
+                () -> service.review(scope,project,manager,false)).status);
+        for (var changes : List.of(List.of(copy,copy),List.of(Map.<String,Object>of("id",84L,"notes","Package: Expo","legacy",false)),
+                List.of(Map.<String,Object>of("id",84L,"notes","Package: Other","legacy",true,"matching_dates",true)),
+                List.of(Map.<String,Object>of("id",88L,"notes","Package: Expo","legacy",true,"matching_dates",true)),List.<Map<String,Object>>of())) {
+            when(db.queryForList(contains("regexp_replace"),eq(start),eq(end),eq("Expo"),eq(0L))).thenReturn(changes);
+            assertEquals(409,assertThrows(TagtogException.class,
+                    () -> service.review(scope,confirmed,admin,true)).status);
+        }
+        verify(db,never()).update(anyString(),any(Object[].class));
+        verify(db,never()).queryForObject(contains("INSERT INTO public.events"),eq(Long.class),any(Object[].class));
+        verifyNoInteractions(audit);
+    }
+
+    @Test void onlyAuthorizedUnambiguousLegacyMatchesGiveSpecificConflictReasons() {
+        store();
+        var d = LocalDate.of(2026,10,20);
+        var req = new ProjectImportRequest(scope.pmsDatasetId(),13,"Expo","Expo",d,d,"AUTO",null);
+        var manager = AppUser.builder().id(2L).roles(Set.of(Role.MANAGER)).allowedEventIds(Set.of(77L)).build();
+        var differentDates = Map.<String,Object>of("id",84L,"legacy",true,"matching_dates",false,"notes","CRM | Package: Secret");
+        var differentPackage = Map.<String,Object>of("id",84L,"legacy",true,"matching_dates",true,"notes","CRM | Package: Secret");
+        when(db.queryForList(contains("regexp_replace"),eq(d),eq(d),eq("Expo"),eq(0L)))
+                .thenReturn(List.of(differentDates)).thenReturn(List.of(differentPackage))
+                .thenReturn(List.of(differentDates,differentPackage)).thenReturn(List.of(differentPackage));
+        var dates = assertThrows(TagtogException.class,() -> service.review(scope,req,admin,false));
+        assertEquals(409,dates.status);
+        assertTrue(dates.getMessage().startsWith("Event CRM") && dates.getMessage().contains("tanggal berbeda"));
+        var addOn = assertThrows(TagtogException.class,() -> service.review(scope,req,admin,false));
+        assertEquals(409,addOn.status);
+        assertTrue(addOn.getMessage().startsWith("Event CRM") && addOn.getMessage().contains("Add-on PMS"));
+        assertFalse(addOn.getMessage().contains("Secret"));
+        var ambiguous = assertThrows(TagtogException.class,() -> service.review(scope,req,admin,false));
+        assertTrue(ambiguous.getMessage().startsWith("Nama sudah"));
+        var denied = assertThrows(TagtogException.class,() -> service.review(scope,req,manager,false));
+        assertEquals(403,denied.status);
+        assertEquals("PROJECT_IMPORT_EVENT_DENIED",denied.code);
+        assertFalse(denied.getMessage().contains("Add-on") || denied.getMessage().contains("Secret"));
+        verifyNoInteractions(audit);
+    }
+
+    @Test void automaticImportChecksFullLinkAndNeverUpdatesEmsBoundEvent() {
+        store();
+        when(db.queryForList(contains("pms_project_id=?"),eq(scope.companyId()),eq(scope.pmsDatasetId()),eq(3L)))
+                .thenReturn(List.of(Map.of("event_id",18L,"crm_dataset_id",scope.datasetId())));
+        var review = service.review(scope,auto(3,"Title",null),admin,false);
+        assertEquals("EXISTING",review.action());
+        assertEquals(18L,service.review(scope,auto(3,"Title",review.expectedState()),admin,true).eventId());
+        var manager = AppUser.builder().id(2L).roles(Set.of(Role.MANAGER)).allowedEventIds(Set.of(99L)).build();
+        assertEquals(403,assertThrows(TagtogException.class,
+                () -> service.review(scope,auto(3,"Title",null),manager,false)).status);
+        assertEquals(409,assertThrows(TagtogException.class,
+                () -> service.review(scope,request(3,"Title",null),admin,false)).status);
+        events.put(3L,new ProjectImportService.Event(22,null,null,"Title",null,null,null,null,null));
+        assertEquals(409,assertThrows(TagtogException.class,
+                () -> service.review(scope,auto(3,"Title",null),admin,false)).status);
+        verify(db,never()).update(anyString(),any(Object[].class));
+        verify(db,never()).queryForObject(contains("INSERT INTO public.events"),eq(Long.class),any(Object[].class));
     }
 
     @Test void creatingManagerGetsOnlyTheNewEvent() {
@@ -153,6 +278,11 @@ class ProjectImportTest {
         var row = json.createObjectNode().put("sourceDatasetId",scope.pmsDatasetId().toString()).put("sourceProjectId",1)
                 .put("name","Project").put("addOn","Package A").put("destination","PARTICIPANT").putNull("dateStart").putNull("dateEnd");
         assertNull(ProjectImportRequest.parse(row,false).dateStart());
+        row.put("destination","AUTO");
+        assertEquals("AUTO",ProjectImportRequest.parse(row,false).destination());
+        row.put("destination","OTHER");
+        assertThrows(TagtogException.class, () -> ProjectImportRequest.parse(row,false));
+        row.put("destination","PARTICIPANT");
         assertThrows(TagtogException.class, () -> ProjectImportRequest.parse(row,true));
         row.put("addOn"," - ");
         assertThrows(TagtogException.class, () -> ProjectImportRequest.parse(row,false));

@@ -13,6 +13,7 @@ import com.crm.repository.RemovalRequestRepository;
 import com.crm.service.SecurityHelper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import java.util.List;
 
@@ -45,6 +46,7 @@ public class RemovalRequestController {
     }
 
     @PostMapping
+    @Transactional
     public ResponseEntity<?> createRemovalRequest(
             @RequestBody RemovalRequestDto request,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
@@ -72,26 +74,16 @@ public class RemovalRequestController {
 
         RemovalRequest saved = removalRequestRepository.save(removalRequest);
 
-        // Soft-delete: mark contact as inactive on creation so it immediately hides from active Database list
-        database.setIsActive(false);
-        databaseRepository.save(database);
-
-        // Tag [TAKEOUT] on any linked EventParticipant notes so UI cleanly recognizes Takeout Request
-        List<EventParticipant> participants = eventParticipantRepository.findByDatabaseId(database.getId());
-        if (participants != null) {
-            for (EventParticipant ep : participants) {
-                String currentNotes = ep.getNotes();
-                if (currentNotes == null || !currentNotes.contains("[TAKEOUT]")) {
-                    ep.setNotes("[TAKEOUT] " + (currentNotes != null ? currentNotes : ""));
-                    eventParticipantRepository.save(ep);
-                }
-            }
+        if (saved.getStatus() != RemovalStatus.rejected) {
+            database.restrictContact();
+            markParticipants(database.getId(), true);
         }
 
         return ResponseEntity.ok(saved);
     }
 
     @PutMapping("/{id}/status")
+    @Transactional
     public ResponseEntity<?> updateStatus(
             @PathVariable Long id, 
             @RequestParam String status,
@@ -107,21 +99,16 @@ public class RemovalRequestController {
         return removalRequestRepository.findById(id).map(req -> {
             try {
                 RemovalStatus newStatus = RemovalStatus.valueOf(status);
+                if (req.getStatus() == newStatus) return ResponseEntity.ok(req);
                 req.setStatus(newStatus);
                 RemovalRequest saved = removalRequestRepository.save(req);
-
-                if (newStatus == RemovalStatus.done || newStatus == RemovalStatus.approved) {
-                    Database d = saved.getDatabase();
-                    if (d != null) {
-                        d.setIsActive(false);
-                        databaseRepository.save(d);
-                    }
-                } else if (newStatus == RemovalStatus.rejected) {
-                    Database d = saved.getDatabase();
-                    if (d != null) {
-                        d.setIsActive(true);
-                        databaseRepository.save(d);
-                    }
+                Database contact = saved.getDatabase();
+                if (contact != null) {
+                    boolean removed = newStatus != RemovalStatus.rejected
+                            || removalRequestRepository.existsByDatabaseIdAndStatusNot(contact.getId(), RemovalStatus.rejected);
+                    if (removed) contact.restrictContact();
+                    else if (!databaseRepository.hasContactRestriction(contact.getId())) contact.releaseContact();
+                    markParticipants(contact.getId(), removed);
                 }
 
                 return ResponseEntity.ok(saved);
@@ -129,6 +116,19 @@ public class RemovalRequestController {
                 return ResponseEntity.badRequest().body("Invalid status");
             }
         }).orElse(ResponseEntity.notFound().build());
+    }
+
+    private void markParticipants(Long databaseId, boolean removed) {
+        final String marker = "[TAKEOUT]";
+        for (EventParticipant participant : eventParticipantRepository.findByDatabaseId(databaseId)) {
+            String notes = participant.getNotes();
+            if (removed && (notes == null || !notes.startsWith(marker))) {
+                participant.setNotes(marker + " " + (notes == null ? "" : notes));
+            } else if (!removed && notes != null && notes.startsWith(marker)) {
+                // Remove only the system prefix, keeping any text entered by the team.
+                participant.setNotes(notes.substring(marker.length()).replaceFirst("^ ", ""));
+            }
+        }
     }
 
     @lombok.Data

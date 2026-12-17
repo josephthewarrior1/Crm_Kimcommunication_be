@@ -10,7 +10,6 @@ import com.crm.domain.AppUser;
 import com.crm.repository.DatabaseRepository;
 import com.crm.repository.FlaggedIdentityRepository;
 import com.crm.service.SecurityHelper;
-import com.crm.service.EmsIdentityReview;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
@@ -76,7 +75,7 @@ public class FlaggedIdentityController {
                     if (phoneMatch || emailMatch) {
                         flag.setDatabase(db);
                         flaggedIdentityRepository.save(flag);
-                        updateDatabaseActiveStatus(db, flag.getStatus());
+                        if (flag.getStatus() == FlagStatus.confirmed) db.restrictContact();
                         updatedAny = true;
                         break;
                     }
@@ -217,11 +216,9 @@ public class FlaggedIdentityController {
         // Save FlaggedIdentity
         FlaggedIdentity saved = flaggedIdentityRepository.save(flaggedIdentity);
 
-        // Auto update database record isActive status
-        if (saved.getDatabase() != null) {
-            updateDatabaseActiveStatus(saved.getDatabase(), saved.getStatus());
+        if (saved.getDatabase() != null && saved.getStatus() == FlagStatus.confirmed) {
+            saved.getDatabase().restrictContact();
         }
-
         return ResponseEntity.ok(saved);
     }
 
@@ -240,6 +237,7 @@ public class FlaggedIdentityController {
 
         return flaggedIdentityRepository.findById(id).map(existing -> {
             Database oldDatabase = existing.getDatabase();
+            boolean wasConfirmed = existing.getStatus() == FlagStatus.confirmed;
             DatabaseDestination originalKind = flagScope(existing);
             Database requestedDatabase = details.getDatabase() == null ? null : databaseRepository.findById(details.getDatabase().getId()).orElse(null);
             if (details.getDatabase() != null && requestedDatabase == null) return ResponseEntity.badRequest().body("Database not found");
@@ -278,13 +276,12 @@ public class FlaggedIdentityController {
 
             FlaggedIdentity saved = flaggedIdentityRepository.save(existing);
 
-            // Update active status for both old and new database record
-            if (newDatabase != null) {
-                updateDatabaseActiveStatus(newDatabase, existing.getStatus());
+            boolean confirmed = saved.getStatus() == FlagStatus.confirmed;
+            boolean moved = oldDatabase != null && (newDatabase == null || !oldDatabase.getId().equals(newDatabase.getId()));
+            if (confirmed && newDatabase != null && (!wasConfirmed || oldDatabase == null || moved)) {
+                newDatabase.restrictContact();
             }
-            if (oldDatabase != null && (newDatabase == null || !oldDatabase.getId().equals(newDatabase.getId()))) {
-                updateDatabaseActiveStatus(oldDatabase, FlagStatus.cleared); // Reset old record's state
-            }
+            if (wasConfirmed && oldDatabase != null && (!confirmed || moved)) releaseIfAllowed(oldDatabase);
 
             return ResponseEntity.ok(saved);
         }).orElse(ResponseEntity.notFound().build());
@@ -306,55 +303,18 @@ public class FlaggedIdentityController {
             Database database = flag.getDatabase();
             flaggedIdentityRepository.delete(flag);
 
-            // After deleting the flag, evaluate if the database record has other confirmed flags
-            if (database != null) {
-                updateDatabaseActiveStatus(database, FlagStatus.cleared);
-            }
+            if (database != null && flag.getStatus() == FlagStatus.confirmed) releaseIfAllowed(database);
 
             return ResponseEntity.noContent().build();
         }).orElse(ResponseEntity.notFound().build());
     }
 
-    @Autowired
-    private com.crm.repository.EventParticipantRepository eventParticipantRepository;
-
-    /**
-     * Updates the active status (isActive) of a database record based on flag status.
-     * If the flag is confirmed, record is soft-deleted (isActive = false).
-     * If suspected/cleared, it is restored, provided there are no other confirmed flags.
-     */
-    private void updateDatabaseActiveStatus(Database database, FlagStatus status) {
-        if (database == null || database.getId() == null || database.getDatabaseDestination() == DatabaseDestination.BOTH) {
-            return;
+    private void releaseIfAllowed(Database contact) {
+        // A flag never grants client approval or overrides another restriction.
+        if (contact.getDatabaseDestination() != DatabaseDestination.BOTH
+                && !databaseRepository.hasContactRestriction(contact.getId())) {
+            contact.releaseContact();
         }
-        databaseRepository.findById(database.getId()).ifPresent(d -> {
-            if (status == FlagStatus.confirmed) {
-                d.setIsActive(false);
-            } else {
-                // Check if there are any other CONFIRMED flags for this database record
-                boolean hasOtherConfirmed = flaggedIdentityRepository.findAll().stream()
-                        .anyMatch(f -> f.getDatabase() != null 
-                                       && f.getDatabase().getId().equals(d.getId()) 
-                                       && f.getStatus() == FlagStatus.confirmed);
-                if (!hasOtherConfirmed) {
-                    d.setIsActive(true);
-
-                    // Restore event participant confirmation status to approve if previously declined due to flag
-                    List<com.crm.domain.EventParticipant> participants = eventParticipantRepository.findByDatabaseId(d.getId());
-                    java.util.Set<Long> affectedEvents = new java.util.HashSet<>();
-                    for (com.crm.domain.EventParticipant ep : participants) {
-                        if (ep.getEvent() != null && !DatabaseDestination.isExact(ep.getEvent().getSyncDestination(), DatabaseDestination.effective(d.getDatabaseDestination()))) continue;
-                        if ("decline".equalsIgnoreCase(ep.getConfirmationStatus()) || "declined".equalsIgnoreCase(ep.getConfirmationStatus())) {
-                            ep.setConfirmationStatus("approve");
-                            eventParticipantRepository.save(ep);
-                            if (ep.getEvent() != null) affectedEvents.add(ep.getEvent().getId());
-                        }
-                    }
-                    affectedEvents.forEach(eventId -> EmsIdentityReview.refresh(eventParticipantRepository, eventId));
-                }
-            }
-            databaseRepository.save(d);
-        });
     }
 
     private boolean matchesSearch(FlaggedIdentity flag, String search) {

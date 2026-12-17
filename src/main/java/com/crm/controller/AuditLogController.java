@@ -111,19 +111,16 @@ public class AuditLogController {
         if (log.getId() != null || AuditLogService.SYNC_MODULE.equalsIgnoreCase(log.getModule()))
             return ResponseEntity.badRequest().build();
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
-        if (currentUser != null) {
-            if (log.getUserId() == null) log.setUserId(currentUser.getId());
-            if (log.getUsername() == null) log.setUsername(currentUser.getUsername());
-            if (log.getUserFullName() == null) log.setUserFullName(currentUser.getFullName());
-        }
-
-        if (log.getIpAddress() == null || log.getIpAddress().isBlank()) {
-            String clientIp = request.getHeader("X-Forwarded-For");
-            if (clientIp == null || clientIp.isEmpty() || "unknown".equalsIgnoreCase(clientIp)) {
-                clientIp = request.getRemoteAddr();
-            }
-            log.setIpAddress(clientIp);
-        }
+        if (currentUser == null) return ResponseEntity.status(401).build();
+        log.setUserId(currentUser.getId());
+        log.setUsername(currentUser.getUsername());
+        log.setUserFullName(currentUser.getFullName());
+        log.setUserRole(currentUser.getRoles().stream().map(Enum::name).sorted()
+                .collect(java.util.stream.Collectors.joining(",")));
+        log.setCreatedAt(null);
+        String forwarded = request.getHeader("X-Forwarded-For");
+        log.setIpAddress(forwarded == null || forwarded.isBlank() || "unknown".equalsIgnoreCase(forwarded)
+                ? request.getRemoteAddr() : forwarded.split(",", 2)[0].trim());
 
         AuditLog saved = auditLogService.recordLog(log);
         return ResponseEntity.ok(saved);

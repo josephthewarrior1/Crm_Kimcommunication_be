@@ -61,7 +61,7 @@ class ContactScalePostgresTest {
         assertEquals(0, em.unwrap(Session.class).getStatistics().getEntityCount());
     }
 
-    @Test void listAndFacetsReturnTheSameResultsWithOnlyOnePageOfDetails() {
+    @Test void listAndFacetsReturnTheSameResultsWithOnlyOnePageOfDetails() throws Exception {
         assertEquals("crm_scale_test", jdbc.queryForObject("select current_database()", String.class));
         assertEquals(0, jdbc.queryForObject("select count(*) from databases", Integer.class));
         jdbc.execute("""
@@ -92,6 +92,22 @@ class ContactScalePostgresTest {
         assertEquals(reference, actual);
         assertEquals(12033, actual.get("total"));
         assertEquals(10, ((List<?>) actual.get("items")).size());
+        var criteria = new PostgresContactSearch.Criteria("user1", null, null, null, null, null, null, "all", "company");
+        var expected = search.page(criteria, "firstName", "desc", 12033, 0).ids();
+        assertTrue(expected.size() > 250 && expected.size() < 12033);
+        assertEquals(expected, search.exportIds(criteria, "firstName", "desc"));
+
+        var response = new org.springframework.mock.web.MockHttpServletResponse();
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        ReflectionTestUtils.setField(controller, "entityManager", em);
+        ReflectionTestUtils.setField(controller, "response", response);
+        ReflectionTestUtils.setField(controller, "json", json);
+        controller.exportDatabases("user1", null, null, null, null, null, null, "all", "firstName", "desc", "company", "test");
+        var export = json.readTree(response.getContentAsByteArray());
+        assertEquals(expected.size(), export.get("total").asInt());
+        assertEquals(expected.size(), export.get("items").size());
+        for (int i = 0; i < expected.size(); i++) assertEquals(expected.get(i).longValue(), export.at("/items/" + i + "/id").asLong());
+        assertEquals(0, em.unwrap(Session.class).getStatistics().getEntityCount());
     }
 
     private Map<?, ?> measure(DatabaseController controller, PostgresContactSearch search) {

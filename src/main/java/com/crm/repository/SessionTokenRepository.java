@@ -11,5 +11,6 @@ import java.util.Optional;
 public interface SessionTokenRepository extends JpaRepository<SessionToken, Long> {
     @EntityGraph(attributePaths = {"user", "user.roles", "user.allowedEventIds"})
     Optional<SessionToken> findByTokenHash(String hash);
+    void deleteByUserId(Long userId);
     List<SessionToken> findByTagtogIssuerAndTagtogSubject(String issuer, String subject);
 }

@@ -12,7 +12,19 @@ public interface DatabaseRepository extends JpaRepository<Database, Long> {
     @org.springframework.data.jpa.repository.Query(value = "SELECT pg_try_advisory_xact_lock(1129467209, :destinationKey)", nativeQuery = true)
     boolean tryLockImportDestination(@org.springframework.data.repository.query.Param("destinationKey") int destinationKey);
 
+    // Serialize changes to a contact's email collection, including concurrent promotions.
+    @Query(value = "select id from databases where id = :id for update", nativeQuery = true)
+    Long lockContact(@Param("id") Long id);
+
     boolean existsByBranchId(Long branchId);
+
+    @Query("""
+        select count(d) > 0 from Database d where d.id = :id and (
+          exists (select 1 from FlaggedIdentity f where f.database = d and f.status = com.crm.domain.FlagStatus.confirmed)
+          or exists (select 1 from RemovalRequest r where r.database = d and r.status <> com.crm.domain.RemovalStatus.rejected)
+        )
+        """)
+    boolean hasContactRestriction(@Param("id") Long id);
     interface UploadCount {
         Long getUserId();
         String getMethod();

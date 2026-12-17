@@ -8,7 +8,6 @@ import com.crm.domain.FlagReason;
 import com.crm.domain.FlagStatus;
 import com.crm.domain.FlaggedIdentity;
 import com.crm.repository.DatabaseRepository;
-import com.crm.repository.EventParticipantRepository;
 import com.crm.repository.FlaggedIdentityRepository;
 import com.crm.service.SecurityHelper;
 import com.crm.service.SuspiciousIdentityService;
@@ -35,7 +34,6 @@ class FlaggedIdentityReadTest {
     private final FlaggedIdentityController controller = new FlaggedIdentityController();
     private final FlaggedIdentityRepository flags = mock(FlaggedIdentityRepository.class);
     private final DatabaseRepository databases = mock(DatabaseRepository.class);
-    private final EventParticipantRepository participants = mock(EventParticipantRepository.class);
     private final FlaggedIdentity confirmed = FlaggedIdentity.builder().id(17L).status(FlagStatus.confirmed)
             .flagReason(FlagReason.duplicate_email).emailUsed("participant@example.invalid").build();
     private final Database matchingContact = Database.builder().id(80L).isActive(true)
@@ -48,7 +46,6 @@ class FlaggedIdentityReadTest {
         ReflectionTestUtils.setField(controller, "securityHelper", security);
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
         ReflectionTestUtils.setField(controller, "databaseRepository", databases);
-        ReflectionTestUtils.setField(controller, "eventParticipantRepository", participants);
         ReflectionTestUtils.setField(controller, "suspiciousIdentityService", new SuspiciousIdentityService());
     }
 
@@ -67,7 +64,7 @@ class FlaggedIdentityReadTest {
         assertTrue(matchingContact.getIsActive());
         verify(flags).findAll();
         verifyNoMoreInteractions(flags);
-        verifyNoInteractions(databases, participants);
+        verifyNoInteractions(databases);
     }
 
     @Test void snapshotAndOptionsOnlyReadPersistedFlagsAndStatusChoices() {
@@ -84,14 +81,14 @@ class FlaggedIdentityReadTest {
                 .containsAll(List.of("suspected", "confirmed", "cleared")));
         verify(flags).findSnapshot();
         verifyNoMoreInteractions(flags);
-        verifyNoInteractions(databases, participants);
+        verifyNoInteractions(databases);
     }
 
     @Test void unauthenticatedReadDoesNotTouchRepositories() {
         assertEquals(401, controller.getFlaggedIdentitySnapshot(null).getStatusCode().value());
         assertEquals(401, controller.getFlaggedIdentitiesList(null, null, null, 1, 10, null).getStatusCode().value());
         assertEquals(401, controller.getFlaggedIdentityFilterOptions(null).getStatusCode().value());
-        verifyNoInteractions(flags, databases, participants);
+        verifyNoInteractions(flags, databases);
     }
 
     @Test void legacyRootStillLinksAndAppliesConfirmedStatusForAuthorizedCaller() {
@@ -105,7 +102,6 @@ class FlaggedIdentityReadTest {
         assertFalse(matchingContact.getIsActive());
         verify(flags, times(2)).findAll();
         verify(flags).save(confirmed);
-        verify(databases).save(matchingContact);
-        verifyNoInteractions(participants);
+        verify(databases).findAll();
     }
 }

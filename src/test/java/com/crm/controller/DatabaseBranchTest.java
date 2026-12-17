@@ -34,6 +34,7 @@ class DatabaseBranchTest {
         when(branches.findById(10L)).thenReturn(Optional.of(branch));
         when(databases.save(any())).thenAnswer(call -> call.getArgument(0));
         ReflectionTestUtils.setField(controller, "securityHelper", security);
+        ReflectionTestUtils.setField(controller, "auditLogService", org.mockito.Mockito.mock(com.crm.service.AuditLogService.class));
         ReflectionTestUtils.setField(controller, "databaseRepository", databases);
         ReflectionTestUtils.setField(controller, "companyRepository", companies);
         ReflectionTestUtils.setField(controller, "companyBranchRepository", branches);

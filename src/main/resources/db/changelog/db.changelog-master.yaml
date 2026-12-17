@@ -93,3 +93,26 @@ databaseChangeLog:
         - sqlFile:
             dbms: postgresql
             path: db/changelog/changes/crm-office-ems-source.sql
+  - changeSet:
+      id: tagtog-crm-contact-restrictions-v1
+      author: tagtog
+      changes:
+        - addColumn:
+            tableName: databases
+            columns:
+              - column:
+                  name: active_before_restriction
+                  type: boolean
+  - changeSet:
+      id: tagtog-crm-event-column-visibility-v1
+      author: tagtog
+      changes:
+        - sql:
+            dbms: postgresql
+            sql: |
+              CREATE TABLE user_event_columns (
+                user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                event_id BIGINT REFERENCES events(id) ON DELETE CASCADE,
+                hidden_columns TEXT NOT NULL
+              );
+              CREATE UNIQUE INDEX uq_user_event_columns ON user_event_columns (user_id, COALESCE(event_id, 0));

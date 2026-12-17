@@ -27,9 +27,11 @@ public class TagtogService {
     private final TagtogIdentityRepository identities;
     private final SessionTokenRepository sessions;
     private final UserRepository users;
+    private final com.crm.service.AuditLogService audit;
 
     public TagtogService(TagtogProperties config, TagtogIamClient iam, TagtogIdentityRepository identities,
-                         SessionTokenRepository sessions, UserRepository users) {
+                         SessionTokenRepository sessions, UserRepository users, com.crm.service.AuditLogService audit) {
+        this.audit = audit;
         this.config = config; this.iam = iam; this.identities = identities;
         this.sessions = sessions; this.users = users;
     }
@@ -69,6 +71,8 @@ public class TagtogService {
                 .tagtogMappingVersion(link.getLinkVersion())
                 .tagtogCompanyId(config.companyId)
                 .tagtogRevoked(false).build());
+        audit.recordUserAction(user, "AUTH", "LOGIN", null, "Session Login",
+                "Pengguna '" + user.getUsername() + "' berhasil login melalui TAGTOG.");
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("token", token); result.put("expiresAt", expires);
         result.put("userId", user.getId()); result.put("username", user.getUsername());

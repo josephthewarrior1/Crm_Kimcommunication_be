@@ -59,6 +59,11 @@ public final class ContactEmailCategory {
                 .filter(Objects::nonNull).anyMatch(email -> isValidEmail(email.getEmail()));
     }
 
+    public static boolean isCompanyType(String type, Boolean corporate) {
+        return "company".equalsIgnoreCase(type)
+                || (!"personal".equalsIgnoreCase(type) && Boolean.TRUE.equals(corporate));
+    }
+
     public static boolean isCompanyEmail(DatabaseEmail email) {
         return email != null && isValidEmail(email.getEmail()) && !isPublicPersonalEmail(email.getEmail())
                 && (Boolean.TRUE.equals(email.getIsCorporate()) || "company".equalsIgnoreCase(email.getEmailType()));

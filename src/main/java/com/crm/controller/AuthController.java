@@ -26,6 +26,8 @@ public class AuthController {
     @Autowired
     private SessionTokenRepository sessionTokenRepository;
 
+    @Autowired private com.crm.service.AuditLogService auditLogService;
+
     @Autowired
     private SecurityHelper securityHelper;
 
@@ -99,6 +101,7 @@ public class AuthController {
     }
 
     @PostMapping("/login")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> login(@RequestBody LoginRequest request) {
         if (tagtogConfig != null && tagtogConfig.enabled) return centralLoginRequired();
         String identifier = request.getUsernameOrEmail();
@@ -148,6 +151,8 @@ public class AuthController {
                 .expiresAt(LocalDateTime.now().plusDays(7))
                 .build();
         SessionToken savedToken = sessionTokenRepository.save(sessionToken);
+        auditLogService.recordUserAction(user, "AUTH", "LOGIN", null, "Session Login",
+                "Pengguna '" + user.getUsername() + "' berhasil login ke sistem CRM.");
 
         return ResponseEntity.ok(LoginResponse.builder()
                 .token(savedToken.getId().toString())

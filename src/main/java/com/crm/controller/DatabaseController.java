@@ -56,6 +56,10 @@ public class DatabaseController {
     @Autowired
     private PostgresContactSearch postgresSearch;
 
+    @jakarta.persistence.PersistenceContext private jakarta.persistence.EntityManager entityManager;
+    @Autowired private com.fasterxml.jackson.databind.ObjectMapper json;
+    @Autowired private jakarta.servlet.http.HttpServletResponse response;
+
     @Autowired
     private CompanyRepository companyRepository;
 
@@ -79,6 +83,8 @@ public class DatabaseController {
 
     @Autowired
     private SecurityHelper securityHelper;
+
+    @Autowired private com.crm.service.AuditLogService auditLogService;
 
     @GetMapping
     public ResponseEntity<?> getAllDatabases(@RequestHeader(value = "Authorization", required = false) String authHeader) {
@@ -120,12 +126,7 @@ public class DatabaseController {
                 : localPage(criteria, sortBy, sortOrder, safeSize, offset);
 
         List<Long> pageIds = result.ids();
-        List<Database> pageItems = List.of();
-        if (!pageIds.isEmpty()) {
-            Map<Long, Database> details = databaseRepository.findSearchDetailsByIdIn(pageIds).stream()
-                    .collect(Collectors.toMap(Database::getId, contact -> contact));
-            pageItems = pageIds.stream().map(details::get).filter(java.util.Objects::nonNull).toList();
-        }
+        List<Database> pageItems = detailsInOrder(pageIds);
 
         return ResponseEntity.ok(Map.of(
                 "page", safePage,
@@ -169,7 +170,15 @@ public class DatabaseController {
         return new Page(ids, companyCount, participantCount, totalVisible, cleanCount, filteredDatabases.size(), dirty, industries);
     }
 
+    private List<Database> detailsInOrder(List<Long> ids) {
+        if (ids.isEmpty()) return List.of();
+        Map<Long, Database> details = databaseRepository.findSearchDetailsByIdIn(ids).stream()
+                .collect(Collectors.toMap(Database::getId, contact -> contact));
+        return ids.stream().map(details::get).filter(java.util.Objects::nonNull).toList();
+    }
+
     @GetMapping("/export")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ResponseEntity<?> exportDatabases(
             @RequestParam(required = false) String search,
             @RequestParam(required = false) Long groupId,
@@ -186,6 +195,29 @@ public class DatabaseController {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
             return ResponseEntity.status(401).body("Unauthorized");
+        }
+
+        if (postgresSearch != null && postgresSearch.supported()) {
+            Criteria criteria = new Criteria(search, groupId, companyId, branchId, positionLevel, industry, city, tab, destination);
+            List<Long> ids = postgresSearch.exportIds(criteria, sortBy, sortOrder);
+            // Keep only the ordered keys and one batch of full contacts in the persistence context.
+            response.setContentType("application/json");
+            try (var output = json.getFactory().createGenerator(response.getOutputStream())) {
+                output.disable(com.fasterxml.jackson.core.JsonGenerator.Feature.AUTO_CLOSE_JSON_CONTENT);
+                output.writeStartObject();
+                output.writeNumberField("total", ids.size());
+                output.writeArrayFieldStart("items");
+                for (int start = 0; start < ids.size(); start += 250) {
+                    var page = ids.subList(start, Math.min(start + 250, ids.size()));
+                    for (Database contact : detailsInOrder(page)) output.writeObject(contact);
+                    entityManager.clear();
+                }
+                output.writeEndArray();
+                output.writeEndObject();
+                return null; // The servlet response is already serialized.
+            } catch (java.io.IOException ex) {
+                throw new java.io.UncheckedIOException("Failed to stream contact export", ex);
+            }
         }
 
         List<Database> items = filterDatabases(searchVisibleDatabases(search, tab, destination),
@@ -403,9 +435,7 @@ public class DatabaseController {
         }
         database.setCreatedByUserId(currentUser.getId());
         database.setEntryMethod("manual");
-        Database saved = databaseRepository.save(database);
-        suspiciousIdentityService.checkAndFlagDatabase(saved);
-        return ResponseEntity.ok(saved);
+        return saveManualProfile(database, currentUser, false);
     }
 
     // The surrounding create transaction owns both the profile and its email rows.
@@ -505,8 +535,17 @@ public class DatabaseController {
             if (isBlank(target.getInstitutionName()) && !isBlank(incoming.getInstitutionName())) target.setInstitutionName(incoming.getInstitutionName().trim());
             if (isBlank(target.getParticipantCategory()) && !isBlank(incoming.getParticipantCategory())) target.setParticipantCategory(incoming.getParticipantCategory().trim());
         }
-        Database saved = databaseRepository.save(target);
+        return saveManualProfile(target, currentUser, reuse);
+    }
+
+    private ResponseEntity<?> saveManualProfile(Database profile, AppUser user, boolean reuse) {
+        Database saved = databaseRepository.save(profile);
         suspiciousIdentityService.checkAndFlagDatabase(saved);
+        String name = (java.util.Objects.toString(saved.getFirstName(), "") + " "
+                + java.util.Objects.toString(saved.getLastName(), "")).trim();
+        auditLogService.recordUserAction(user, "DATABASE", reuse ? "UPDATE" : "CREATE", saved.getId(),
+                name.length() <= 255 ? name : null,
+                (reuse ? "Memperbarui" : "Menambahkan") + " kontak database '" + name + "'.");
         return ResponseEntity.ok(saved);
     }
 
@@ -529,6 +568,7 @@ public class DatabaseController {
     }
 
     @PutMapping("/{id}")
+    @Transactional
     public ResponseEntity<?> updateDatabase(
             @PathVariable Long id, 
             @RequestBody Database databaseDetails, 
@@ -544,6 +584,7 @@ public class DatabaseController {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN or MANAGER can update database records");
         }
 
+        databaseRepository.lockContact(id);
         return databaseRepository.findById(id).map(existing -> {
             DatabaseDestination kind = DatabaseDestination.effective(existing.getDatabaseDestination());
             if (kind == DatabaseDestination.BOTH) return ResponseEntity.status(409).body("Profil legacy harus dipisahkan sebelum diedit.");
@@ -584,8 +625,11 @@ public class DatabaseController {
             if (databaseDetails.getLinkedinUrl() != null) existing.setLinkedinUrl(databaseDetails.getLinkedinUrl());
             if (databaseDetails.getDatabaseType() != null) existing.setDatabaseType(databaseDetails.getDatabaseType());
             if (databaseDetails.getSource() != null) existing.setSource(databaseDetails.getSource());
-            if (databaseDetails.getIsActive() != null) {
-                existing.setIsActive(databaseDetails.getIsActive());
+            if (Boolean.FALSE.equals(databaseDetails.getIsActive())) {
+                existing.setIsActive(false);
+            } else if (Boolean.TRUE.equals(databaseDetails.getIsActive()) && !Boolean.TRUE.equals(existing.getIsActive())
+                    && !databaseRepository.hasContactRestriction(id)) {
+                existing.setIsActive(true);
             }
 
             Database saved = databaseRepository.save(existing);
@@ -608,6 +652,7 @@ public class DatabaseController {
         if (!securityHelper.hasAnyRole(currentUser, Role.ADMIN, Role.MANAGER)) {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN or MANAGER can update contact data");
         }
+        databaseRepository.lockContact(id);
         Database existing = databaseRepository.findById(id).orElse(null);
         if (existing == null) return ResponseEntity.notFound().build();
         if (DatabaseDestination.effective(existing.getDatabaseDestination()) == DatabaseDestination.BOTH) {
@@ -700,6 +745,7 @@ public class DatabaseController {
     }
 
     @PostMapping("/{databaseId}/emails")
+    @Transactional
     public ResponseEntity<?> addDatabaseEmail(
             @PathVariable Long databaseId, 
             @RequestBody DatabaseEmail databaseEmail,
@@ -720,6 +766,7 @@ public class DatabaseController {
         boolean personalEmail = "personal".equalsIgnoreCase(databaseEmail.getEmailType());
         if (databaseEmail.getId() != null) return ResponseEntity.badRequest().body("Email baru tidak boleh memuat ID email tersimpan.");
         if (!ContactEmailCategory.isValidEmail(cleanEmail)) return ResponseEntity.badRequest().body("Format email tidak valid.");
+        databaseRepository.lockContact(databaseId);
         return databaseRepository.findById(databaseId).map(database -> {
             DatabaseDestination kind = DatabaseDestination.effective(database.getDatabaseDestination());
             if (kind == DatabaseDestination.BOTH) return ResponseEntity.status(409).body("Profil legacy harus dipisahkan sebelum diedit.");
@@ -740,6 +787,7 @@ public class DatabaseController {
             }
             databaseEmail.setDatabase(database);
             databaseEmail.setEmail(cleanEmail);
+            promotePrimary(database, databaseEmail);
             DatabaseEmail savedEmail = databaseEmailRepository.save(databaseEmail);
             suspiciousIdentityService.checkAndFlagDatabase(database);
             return ResponseEntity.ok(savedEmail);
@@ -762,6 +810,7 @@ public class DatabaseController {
         if (!securityHelper.hasAnyRole(currentUser, Role.ADMIN, Role.MANAGER)) {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN or MANAGER can edit emails");
         }
+        databaseRepository.lockContact(databaseId);
         Database database = databaseRepository.findById(databaseId).orElse(null);
         if (database == null) return ResponseEntity.notFound().build();
         if (DatabaseDestination.effective(database.getDatabaseDestination()) == DatabaseDestination.BOTH) {
@@ -865,6 +914,13 @@ public class DatabaseController {
                         corporate, index == 0 && primary, verified, retained != null));
             }
         }
+        Set<Boolean> primaries = new java.util.HashSet<>();
+        for (EmailWrite write : writes.values()) {
+            if (write.primary() && !write.skip()
+                    && !primaries.add(ContactEmailCategory.isCompanyType(write.type(), write.corporate()))) {
+                throw new IllegalArgumentException("Pilih satu email utama per kategori.");
+            }
+        }
         return new java.util.ArrayList<>(writes.values());
     }
 
@@ -877,7 +933,19 @@ public class DatabaseController {
         email.setIsCorporate(write.corporate());
         email.setIsPrimary(write.primary());
         email.setIsVerified(write.verified());
+        promotePrimary(database, email);
         return email;
+    }
+
+    private void promotePrimary(Database database, DatabaseEmail selected) {
+        if (!Boolean.TRUE.equals(selected.getIsPrimary()) || database.getEmails() == null) return;
+        boolean company = ContactEmailCategory.isCompanyType(selected.getEmailType(), selected.getIsCorporate());
+        for (DatabaseEmail other : database.getEmails()) {
+            if (other != selected && Boolean.TRUE.equals(other.getIsPrimary())
+                    && company == ContactEmailCategory.isCompanyType(other.getEmailType(), other.getIsCorporate())) {
+                other.setIsPrimary(false);
+            }
+        }
     }
 
     @GetMapping("/{databaseId}/emails")
@@ -911,10 +979,11 @@ public class DatabaseController {
     }
 
     @PutMapping("/{databaseId}/emails/{emailId}")
+    @Transactional
     public ResponseEntity<?> updateDatabaseEmail(
             @PathVariable Long databaseId, 
             @PathVariable Long emailId, 
-            @RequestBody DatabaseEmail updated,
+            @RequestBody EmailBatchEntry updated,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
@@ -924,9 +993,10 @@ public class DatabaseController {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN or MANAGER can edit emails");
         }
 
+        databaseRepository.lockContact(databaseId);
         return databaseEmailRepository.findById(emailId).map(email -> {
-            String cleanEmail = updated.getEmail() != null && !updated.getEmail().trim().isEmpty()
-                    ? updated.getEmail().trim().toLowerCase()
+            String cleanEmail = updated.email() != null && !updated.email().trim().isEmpty()
+                    ? updated.email().trim().toLowerCase()
                     : email.getEmail();
             if (email.getDatabase() == null || !databaseId.equals(email.getDatabase().getId())) {
                 return ResponseEntity.notFound().build();
@@ -934,9 +1004,9 @@ public class DatabaseController {
             if (!ContactEmailCategory.isValidEmail(cleanEmail)) {
                 return ResponseEntity.badRequest().body("Format email tidak valid");
             }
-            String targetType = updated.getEmailType() != null ? updated.getEmailType() : email.getEmailType();
-            boolean targetCorporate = updated.getIsCorporate() != null ? updated.getIsCorporate()
-                    : updated.getEmailType() != null ? "company".equalsIgnoreCase(updated.getEmailType())
+            String targetType = updated.emailType() != null ? updated.emailType() : email.getEmailType();
+            boolean targetCorporate = updated.isCorporate() != null ? updated.isCorporate()
+                    : updated.emailType() != null ? "company".equalsIgnoreCase(updated.emailType())
                     : Boolean.TRUE.equals(email.getIsCorporate());
             if (DatabaseDestination.effective(email.getDatabase().getDatabaseDestination()).includesCompany()
                     && (targetCorporate || "company".equalsIgnoreCase(targetType))
@@ -946,7 +1016,6 @@ public class DatabaseController {
             boolean personalEmail = "personal".equalsIgnoreCase(targetType);
             DatabaseDestination kind = DatabaseDestination.effective(email.getDatabase().getDatabaseDestination());
             if (kind == DatabaseDestination.BOTH) return ResponseEntity.status(409).body("Profil legacy harus dipisahkan sebelum diedit.");
-            if (!ContactEmailCategory.isValidEmail(cleanEmail)) return ResponseEntity.badRequest().body("Format email tidak valid.");
             List<DatabaseEmail> owners = databaseEmailRepository.findAllByEmailIgnoreCase(cleanEmail);
             if (owners.stream().anyMatch(existing -> existing.getDatabase() == null)) return ResponseEntity.badRequest().body("Pemilik email belum dapat dipastikan; tinjau data lama.");
             boolean duplicate = owners.stream()
@@ -956,20 +1025,22 @@ public class DatabaseController {
             if (duplicate) {
                 return ResponseEntity.badRequest().body("Email address is already in use");
             }
-            if (updated.getEmail() != null && !updated.getEmail().trim().isEmpty()) {
+            if (updated.email() != null && !updated.email().trim().isEmpty()) {
                 email.setEmail(cleanEmail);
+                email.setDomain(cleanEmail.substring(cleanEmail.indexOf('@') + 1));
             }
-            if (updated.getEmailType() != null) {
-                email.setEmailType(updated.getEmailType());
-                if ("personal".equalsIgnoreCase(updated.getEmailType())) email.setIsCorporate(false);
-                if ("company".equalsIgnoreCase(updated.getEmailType())) email.setIsCorporate(true);
+            if (updated.emailType() != null) {
+                email.setEmailType(updated.emailType());
+                if ("personal".equalsIgnoreCase(updated.emailType())) email.setIsCorporate(false);
+                if ("company".equalsIgnoreCase(updated.emailType())) email.setIsCorporate(true);
             }
-            if (updated.getIsPrimary() != null) {
-                email.setIsPrimary(updated.getIsPrimary());
+            if (updated.isPrimary() != null) {
+                email.setIsPrimary(updated.isPrimary());
             }
-            if (updated.getIsCorporate() != null) {
-                email.setIsCorporate(updated.getIsCorporate());
+            if (updated.isCorporate() != null) {
+                email.setIsCorporate(updated.isCorporate());
             }
+            promotePrimary(email.getDatabase(), email);
             DatabaseEmail savedEmail = databaseEmailRepository.save(email);
             if (email.getDatabase() != null) {
                 suspiciousIdentityService.checkAndFlagDatabase(email.getDatabase());
@@ -979,6 +1050,7 @@ public class DatabaseController {
     }
 
     @DeleteMapping("/{databaseId}/emails/{emailId}")
+    @Transactional
     public ResponseEntity<?> deleteDatabaseEmail(
             @PathVariable Long databaseId, 
             @PathVariable Long emailId,
@@ -991,9 +1063,12 @@ public class DatabaseController {
             return ResponseEntity.status(403).body("Forbidden: Only ADMIN or MANAGER can delete emails");
         }
 
+        databaseRepository.lockContact(databaseId);
         DatabaseEmail email = databaseEmailRepository.findById(emailId).orElse(null);
         if (email == null || email.getDatabase() == null || !databaseId.equals(email.getDatabase().getId())) return ResponseEntity.notFound().build();
         if (email.getDatabase().getDatabaseDestination() == DatabaseDestination.BOTH) return ResponseEntity.status(409).body("Profil legacy harus dipisahkan sebelum diedit.");
+        List<DatabaseEmail> owned = email.getDatabase().getEmails();
+        if (owned != null) owned.removeIf(entry -> emailId.equals(entry.getId()));
         databaseEmailRepository.deleteById(emailId);
         return ResponseEntity.noContent().build();
     }

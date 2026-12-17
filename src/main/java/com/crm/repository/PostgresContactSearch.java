@@ -179,6 +179,14 @@ public class PostgresContactSearch {
         });
     }
 
+    public List<Long> exportIds(Criteria criteria, String sortBy, String sortOrder) {
+        Query q = new Query(criteria, false);
+        String order = sortExpression(sortBy) + ("desc".equalsIgnoreCase(sortOrder) ? " desc" : " asc");
+        String sql = q.base + "select id from classified where " + q.destination + " and " + q.matches(null)
+                + " order by " + order + ", id";
+        return jdbc.queryForList(sql, q.params, Long.class);
+    }
+
     public Map<String, List<Choice>> options(Criteria criteria) {
         Query q = new Query(criteria, false);
         String sql = q.base + """

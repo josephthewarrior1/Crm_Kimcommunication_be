@@ -34,6 +34,7 @@ import com.crm.repository.UserRepository;
 import com.crm.service.AuditLogService;
 import com.crm.service.AuditLogService.SyncSource;
 import com.crm.service.SecurityHelper;
+import com.crm.service.EventColumnService;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
@@ -62,10 +63,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import static com.crm.service.EventColumnService.extractPic;
+
 @RestController
 @RequestMapping("/api/events")
 public class EventController {
-    private static final Pattern PIC_PATTERN = Pattern.compile("\\[PIC:\\s*([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern PRE_EVENT_APPROVAL_PATTERN = Pattern.compile("\\[PreEventApproval:\\s*([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern EVENT_IMPORT_EMAIL = Pattern.compile("^[^\\s@,;]+@[^\\s@,;]+\\.[^\\s@,;]+$", Pattern.UNICODE_CHARACTER_CLASS);
 
@@ -102,6 +104,12 @@ public class EventController {
 
     @Autowired
     private SecurityHelper securityHelper;
+
+    @Autowired private EventColumnService eventColumns;
+
+    private Set<String> hiddenColumns(AppUser user, Long eventId) {
+        return isViewer(user) ? eventColumns.hidden(user.getId(), eventId) : Set.of();
+    }
 
     @Autowired
     private AuditLogService auditLogService;
@@ -368,6 +376,7 @@ public class EventController {
         int toIndex = Math.min(fromIndex + safeSize, total);
         List<EventParticipant> items = filtered.subList(fromIndex, toIndex);
         if(sourceRegistrationTimes!=null)sourceRegistrationTimes.enrich(items);
+        Set<String> hidden = hiddenColumns(currentUser, id);
 
         return ResponseEntity.ok(Map.of(
                 "eventId", id,
@@ -375,7 +384,8 @@ public class EventController {
                 "size", safeSize,
                 "total", total,
                 "totalPages", (int) Math.ceil(total / (double) safeSize),
-                "items", items
+                "columnConfig", EventColumnService.config(hidden),
+                "items", hidden.isEmpty() ? items : items.stream().map(row -> eventColumns.visible(row, hidden)).toList()
         ));
     }
 
@@ -531,12 +541,13 @@ public class EventController {
         String fileName = sanitizeFileName(safe(event.getName()).isBlank() ? "event_participants" : event.getName())
                 + "_" + normalizedTab.replaceAll("[^a-z0-9]+", "_") + ".xlsx";
 
+        Set<String> hidden = hiddenColumns(currentUser, id);
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < participants.size(); i++) {
             EventParticipant participant = participants.get(i);
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("No", i + 1);
-            row.put("Company Name", safe(participant.getDatabase() != null && participant.getDatabase().getCompany() != null ? participant.getDatabase().getCompany().getName() : null));
+            row.put("Company Name", contactOrganization(participant.getDatabase()));
             row.put("Salutation", safe(participant.getDatabase() != null ? participant.getDatabase().getSalutation() : null));
             row.put("First Name", safe(participant.getDatabase() != null ? participant.getDatabase().getFirstName() : null));
             row.put("Last Name", safe(participant.getDatabase() != null ? participant.getDatabase().getLastName() : null));
@@ -544,9 +555,9 @@ public class EventController {
             row.put("Job Title", safe(participant.getDatabase() != null ? participant.getDatabase().getJobTitle() : null));
             row.put("Office Phone", contactOfficePhone(participant.getDatabase()));
             row.put("Mobile Phone", safe(participant.getDatabase() != null ? participant.getDatabase().getMobilePhone() : null));
-            row.put("Office Email", getOfficeEmail(participant));
-            row.put("Personal Email", getPersonalEmail(participant));
-            row.put("Industry", safe(participant.getDatabase() != null && participant.getDatabase().getCompany() != null ? participant.getDatabase().getCompany().getIndustry() : null));
+            row.put("Office Email", getContactEmail(participant, true, hidden));
+            row.put("Personal Email", getContactEmail(participant, false, hidden));
+            row.put("Industry", contactIndustry(participant.getDatabase()));
             row.put("PIC", extractPic(participant.getNotes()));
             row.put("Notes", stripMetadataNotes(participant.getNotes()));
 
@@ -562,6 +573,7 @@ public class EventController {
                 row.put("Hari H", normalizeExportStatus(getHariHStatus(participant)));
             }
 
+            EventColumnService.filterExport(row, hidden);
             rows.add(row);
         }
 
@@ -605,9 +617,14 @@ public class EventController {
                 List<String> issues = new ArrayList<>(draft.issues());
                 List<String> fileConflicts = conflicts.getOrDefault(draft.rowNumber(), List.of());
                 issues.addAll(fileConflicts);
+                Integer repeatedRow = batch.repeats().get(draft.rowNumber());
                 String status = !draft.issues().isEmpty() ? "error" : !fileConflicts.isEmpty() ? "conflict"
-                        : draft.existingEventParticipant() ? "duplicate" : "valid";
-                if (status.equals("duplicate")) { duplicate++; issues.add("Already registered in this event"); }
+                        : draft.existingEventParticipant() || repeatedRow != null ? "duplicate" : "valid";
+                if (status.equals("duplicate")) {
+                    duplicate++;
+                    issues.add(draft.existingEventParticipant() ? "Already registered in this event"
+                            : "Peserta sama dengan baris " + repeatedRow + " di file ini.");
+                }
                 else if (status.equals("valid")) valid++;
                 else errors++;
                 Map<String, Object> row = new LinkedHashMap<>();
@@ -1071,9 +1088,7 @@ public class EventController {
         );
 
         List<String> companies = participants.stream()
-                .map(participant -> participant.getDatabase() != null && participant.getDatabase().getCompany() != null
-                        ? safe(participant.getDatabase().getCompany().getName()).trim()
-                        : "")
+                .map(participant -> contactOrganization(participant.getDatabase()))
                 .filter(value -> !value.isBlank())
                 .distinct()
                 .sorted(String::compareToIgnoreCase)
@@ -1089,9 +1104,7 @@ public class EventController {
                 .toList();
 
         List<String> industries = participants.stream()
-                .map(participant -> participant.getDatabase() != null && participant.getDatabase().getCompany() != null
-                        ? safe(participant.getDatabase().getCompany().getIndustry()).trim()
-                        : "")
+                .map(participant -> contactIndustry(participant.getDatabase()))
                 .filter(value -> !value.isBlank())
                 .distinct()
                 .sorted(String::compareToIgnoreCase)
@@ -1106,13 +1119,14 @@ public class EventController {
                 .sorted(String::compareToIgnoreCase)
                 .toList();
 
+        Set<String> hidden = hiddenColumns(currentUser, id);
         return ResponseEntity.ok(Map.of(
                 "eventId", id,
                 "tab", normalizedTab,
-                "companies", companies,
-                "positions", positions,
-                "industries", industries,
-                "pics", pics
+                "companies", hidden.contains("companyName") ? List.of() : companies,
+                "positions", hidden.contains("positionLevel") ? List.of() : positions,
+                "industries", hidden.contains("industry") ? List.of() : industries,
+                "pics", hidden.contains("pic") ? List.of() : pics
         ));
     }
 
@@ -1140,6 +1154,7 @@ public class EventController {
         }
 
         if (!isEventDestination(event.getSyncDestination())) return unclassifiedEvent();
+        if (isViewer(currentUser)) return ResponseEntity.status(403).build();
         List<EventParticipant> allParticipants = eventParticipantRepository.findAll();
         Set<Long> currentEventDatabaseIds = allParticipants.stream()
                 .filter(participant -> participant.getEvent() != null && Objects.equals(participant.getEvent().getId(), id))
@@ -1205,7 +1220,7 @@ public class EventController {
                 .toList();
 
         List<String> companyOptions = availableDatabases.stream()
-                .map(database -> database.getCompany() != null ? safe(database.getCompany().getName()).trim() : "")
+                .map(database -> contactOrganization(database))
                 .filter(value -> !value.isBlank())
                 .distinct()
                 .sorted(String::compareToIgnoreCase)
@@ -1219,7 +1234,7 @@ public class EventController {
                 .toList();
 
         List<String> industryOptions = availableDatabases.stream()
-                .map(database -> database.getCompany() != null ? safe(database.getCompany().getIndustry()).trim() : "")
+                .map(database -> contactIndustry(database))
                 .filter(value -> !value.isBlank())
                 .distinct()
                 .sorted(String::compareToIgnoreCase)
@@ -1316,6 +1331,11 @@ public class EventController {
         ));
     }
 
+    private boolean reversedDates(Event event) {
+        return event.getDateStart() != null && event.getDateEnd() != null
+                && event.getDateEnd().isBefore(event.getDateStart());
+    }
+
     @PostMapping
     public ResponseEntity<?> createEvent(
             @RequestBody Event event,
@@ -1335,6 +1355,9 @@ public class EventController {
             return ResponseEntity.badRequest().body("Event name is required");
         }
 
+        if (reversedDates(event)) {
+            return ResponseEntity.badRequest().body("Tanggal selesai tidak boleh lebih awal dari tanggal mulai.");
+        }
         String cleanName = event.getName().trim();
         if (eventRepository.existsByNameIgnoreCase(cleanName)) {
             return ResponseEntity.badRequest().body("Event name already exists");
@@ -1383,6 +1406,9 @@ public class EventController {
 
         if (eventDetails.getName() == null || eventDetails.getName().trim().isEmpty()) {
             return ResponseEntity.badRequest().body("Event name is required");
+        }
+        if (reversedDates(eventDetails)) {
+            return ResponseEntity.badRequest().body("Tanggal selesai tidak boleh lebih awal dari tanggal mulai.");
         }
         String cleanName = eventDetails.getName().trim();
 
@@ -1646,7 +1672,7 @@ public class EventController {
         String combinedText = String.join(" ",
                 safe(database.getFirstName()),
                 safe(database.getLastName()),
-                safe(database.getCompany() != null ? database.getCompany().getName() : null),
+                contactOrganization(database),
                 safe(database.getJobTitle()),
                 emailText,
                 safe(database.getMobilePhone())
@@ -1661,7 +1687,7 @@ public class EventController {
         if (company == null || company.isBlank()) {
             return true;
         }
-        return safe(database.getCompany() != null ? database.getCompany().getName() : null)
+        return contactOrganization(database)
                 .equalsIgnoreCase(company.trim());
     }
 
@@ -1677,7 +1703,7 @@ public class EventController {
         if (industry == null || industry.isBlank()) {
             return true;
         }
-        return safe(database.getCompany() != null ? database.getCompany().getIndustry() : null)
+        return contactIndustry(database)
                 .equalsIgnoreCase(industry.trim());
     }
 
@@ -1695,8 +1721,19 @@ public class EventController {
                 : database.getCompany() != null ? database.getCompany().getCity() : null);
     }
 
+    private String contactOrganization(Database database) {
+        return database == null ? "" : safe(database.contactOrganization()).trim();
+    }
+
+    private String contactIndustry(Database database) {
+        if (database == null) return "";
+        if (database.getDatabaseDestination() == DatabaseDestination.PARTICIPANT) return safe(database.getOrganizationIndustry()).trim();
+        return database.getCompany() == null ? "" : safe(database.getCompany().getIndustry()).trim();
+    }
+
     private String contactOfficePhone(Database database) {
         if (database == null) return "";
+        if (database.getDatabaseDestination() == DatabaseDestination.PARTICIPANT) return safe(database.getOrganizationOfficePhone());
         return safe(database.getBranch() != null ? database.getBranch().getOfficePhone()
                 : database.getCompany() != null ? database.getCompany().getOfficePhone() : null);
     }
@@ -1939,9 +1976,7 @@ public class EventController {
 
     private boolean matchesCompany(EventParticipant participant, String company) {
         if (company == null || company.isBlank()) return true;
-        String participantCompany = participant.getDatabase() != null && participant.getDatabase().getCompany() != null
-                ? safe(participant.getDatabase().getCompany().getName())
-                : "";
+        String participantCompany = contactOrganization(participant.getDatabase());
         return participantCompany.equalsIgnoreCase(company.trim());
     }
 
@@ -1963,9 +1998,7 @@ public class EventController {
 
     private boolean matchesIndustry(EventParticipant participant, String industry) {
         if (industry == null || industry.isBlank()) return true;
-        String participantIndustry = participant.getDatabase() != null && participant.getDatabase().getCompany() != null
-                ? safe(participant.getDatabase().getCompany().getIndustry())
-                : "";
+        String participantIndustry = contactIndustry(participant.getDatabase());
         return participantIndustry.equalsIgnoreCase(industry.trim());
     }
 
@@ -2043,7 +2076,7 @@ public class EventController {
                 safe(participant.getDatabase() != null ? participant.getDatabase().getLastName() : null),
                 safe(participant.getDatabase() != null ? participant.getDatabase().getJobTitle() : null),
                 safe(participant.getDatabase() != null ? participant.getDatabase().getMobilePhone() : null),
-                safe(participant.getDatabase() != null && participant.getDatabase().getCompany() != null ? participant.getDatabase().getCompany().getName() : null),
+                contactOrganization(participant.getDatabase()),
                 safe(participant.getNotes())
         ).toLowerCase(Locale.ROOT);
         for (String term : terms) {
@@ -2100,14 +2133,6 @@ public class EventController {
         return status.isBlank() ? "pending" : status;
     }
 
-    private String extractPic(String notes) {
-        if (notes == null || notes.isBlank()) return "";
-        Matcher matcher = PIC_PATTERN.matcher(notes);
-        if (matcher.find()) {
-            return matcher.group(1).trim();
-        }
-        return "";
-    }
 
     private String getHariHStatus(EventParticipant participant) {
         String reminder = safe(participant.getReminderHariH()).toLowerCase(Locale.ROOT);
@@ -2123,7 +2148,7 @@ public class EventController {
         if (cleanNotes.isBlank()) {
             return "[PIC: " + picName + "]";
         }
-        if (PIC_PATTERN.matcher(cleanNotes).find()) {
+        if (!extractPic(cleanNotes).isEmpty()) {
             return cleanNotes.replaceAll("(?i)\\[PIC:\\s*[^\\]]+\\]", "[PIC: " + picName + "]");
         }
         return "[PIC: " + picName + "] " + cleanNotes;
@@ -2134,27 +2159,15 @@ public class EventController {
         return value.trim();
     }
 
-    private String getOfficeEmail(EventParticipant participant) {
-        if (participant.getDatabase() == null || participant.getDatabase().getEmails() == null) {
-            return "";
-        }
-        return participant.getDatabase().getEmails().stream()
-                .filter(email -> "company".equalsIgnoreCase(safe(email.getEmailType())) || Boolean.TRUE.equals(email.getIsCorporate()))
-                .map(email -> safe(email.getEmail()).trim())
-                .filter(value -> !value.isBlank())
-                .findFirst()
-                .orElse("");
-    }
-
-    private String getPersonalEmail(EventParticipant participant) {
-        if (participant.getDatabase() == null || participant.getDatabase().getEmails() == null) {
-            return "";
-        }
-        return participant.getDatabase().getEmails().stream()
-                .filter(email -> "personal".equalsIgnoreCase(safe(email.getEmailType())) || Boolean.FALSE.equals(email.getIsCorporate()))
-                .map(email -> safe(email.getEmail()).trim())
-                .filter(value -> !value.isBlank())
-                .findFirst()
+    private String getContactEmail(EventParticipant participant, boolean office, Set<String> hidden) {
+        Database contact = participant.getDatabase();
+        if (contact == null || contact.getEmails() == null) return "";
+        return contact.getEmails().stream()
+                .filter(email -> EventColumnService.visibleEmail(email.getEmailType(), Boolean.TRUE.equals(email.getIsCorporate()), hidden))
+                .filter(email -> ContactEmailCategory.isCompanyType(email.getEmailType(), email.getIsCorporate()) == office)
+                .filter(email -> !safe(email.getEmail()).isBlank())
+                .min(Comparator.comparing(email -> !Boolean.TRUE.equals(email.getIsPrimary())))
+                .map(email -> email.getEmail().trim())
                 .orElse("");
     }
 
@@ -2352,6 +2365,7 @@ public class EventController {
             }
             if (candidateNames.size() > 1) draft.issues().add("Identitas peserta cocok dengan beberapa profil di file ini; rapikan duplikat sebelum import.");
         }
+        Map<Integer, Integer> repeats = new LinkedHashMap<>();
         for (int first = 0; first < drafts.size(); first++) {
             for (int second = first + 1; second < drafts.size(); second++) {
                 ImportValidationRowDraft left = drafts.get(first), right = drafts.get(second);
@@ -2378,13 +2392,20 @@ public class EventController {
                 if (problem != null) {
                     left.issues().add(problem + " Periksa baris " + right.rowNumber() + ".");
                     right.issues().add(problem + " Periksa baris " + left.rowNumber() + ".");
+                } else if (sameExisting || ((sharedPhone || sharedEmail)
+                        && (leftName.isBlank() || rightName.isBlank() || leftName.equals(rightName)))) {
+                    int source = repeats.getOrDefault(left.rowNumber(), left.rowNumber());
+                    Integer previous = repeats.putIfAbsent(right.rowNumber(), source);
+                    if (previous != null && previous != source) {
+                        right.issues().add("Identitas peserta cocok dengan beberapa profil di file ini; rapikan duplikat sebelum import.");
+                    }
                 }
             }
         }
-        return new EventImportBatch(drafts, blankCount);
+        return new EventImportBatch(drafts, blankCount, repeats);
     }
 
-    private record EventImportBatch(List<ImportValidationRowDraft> rows, int blankCount) {}
+    private record EventImportBatch(List<ImportValidationRowDraft> rows, int blankCount, Map<Integer, Integer> repeats) {}
 
     private List<String> eventImportEmails(String... values) {
         return ExcelImportController.splitEmailTokens(String.join(";", values));

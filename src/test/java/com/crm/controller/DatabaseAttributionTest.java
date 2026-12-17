@@ -26,6 +26,7 @@ class DatabaseAttributionTest {
         when(security.hasAnyRole(user,Role.ADMIN,Role.MANAGER)).thenReturn(true);
         ReflectionTestUtils.setField(controller,"databaseRepository",databases);
         ReflectionTestUtils.setField(controller,"securityHelper",security);
+        ReflectionTestUtils.setField(controller, "auditLogService", org.mockito.Mockito.mock(com.crm.service.AuditLogService.class));
         ReflectionTestUtils.setField(controller,"suspiciousIdentityService",mock(SuspiciousIdentityService.class));
         when(databases.save(any())).thenAnswer(i -> i.getArgument(0));
         Database contact=Database.builder().firstName("Budi").createdByUserId(99L).entryMethod("excel_import").build();

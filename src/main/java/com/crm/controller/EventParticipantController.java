@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -44,6 +45,8 @@ public class EventParticipantController {
     @Autowired
     private SecurityHelper securityHelper;
 
+    @Autowired private com.crm.service.EventColumnService eventColumns;
+
     @Autowired
     private AuditLogService auditLogService;
 
@@ -62,7 +65,9 @@ public class EventParticipantController {
                             && currentUser.getAllowedEventIds().contains(participant.getEvent().getId()))
                     .toList();
             if(sourceRegistrationTimes!=null)sourceRegistrationTimes.enrich(visible);
-            return ResponseEntity.ok(visible);
+            Map<Long, Set<String>> byEvent = new LinkedHashMap<>();
+            return ResponseEntity.ok(visible.stream().map(row -> eventColumns.visible(row,
+                    byEvent.computeIfAbsent(row.getEvent().getId(), id -> eventColumns.hidden(currentUser.getId(), id)))).toList());
         }
         var visible=eventParticipantRepository.findAll();
         if(sourceRegistrationTimes!=null)sourceRegistrationTimes.enrich(visible);
@@ -282,6 +287,10 @@ public class EventParticipantController {
                         participantDisplayName(savedParticipant),
                         "Mengubah peserta '" + participantDisplayName(savedParticipant) + "' di event '" + eventName + "'. Perubahan: " + String.join(", ", changes)
                 );
+            }
+            if (isViewer(currentUser)) {
+                var hidden = eventColumns.hidden(currentUser.getId(), savedParticipant.getEvent().getId());
+                return ResponseEntity.ok(eventColumns.visible(savedParticipant, hidden));
             }
             return ResponseEntity.ok(savedParticipant);
         }).orElse(ResponseEntity.notFound().build());
@@ -538,8 +547,8 @@ public class EventParticipantController {
 
         if (startDate != null && !startDate.trim().isEmpty() && endDate != null && !endDate.trim().isEmpty()) {
             try {
-                LocalDateTime start = LocalDateTime.parse(startDate.trim() + "T00:00:00");
-                LocalDateTime end = LocalDateTime.parse(endDate.trim() + "T23:59:59");
+                LocalDateTime start = reportMidnight(LocalDate.parse(startDate.trim()));
+                LocalDateTime end = reportMidnight(LocalDate.parse(endDate.trim()).plusDays(1));
                 return ResponseEntity.ok(eventParticipantActivityRepository.findByEventIdAndDateRange(eventId, start, end));
             } catch (Exception e) {
                 // Fallback if parsing fails
@@ -572,8 +581,8 @@ public class EventParticipantController {
 
         if (startDate != null && !startDate.trim().isEmpty() && endDate != null && !endDate.trim().isEmpty()) {
             try {
-                LocalDateTime start = LocalDateTime.parse(startDate.trim() + "T00:00:00");
-                LocalDateTime end = LocalDateTime.parse(endDate.trim() + "T23:59:59");
+                LocalDateTime start = reportMidnight(LocalDate.parse(startDate.trim()));
+                LocalDateTime end = reportMidnight(LocalDate.parse(endDate.trim()).plusDays(1));
                 activities = eventParticipantActivityRepository.findByEventIdAndDateRange(eventId, start, end);
             } catch (Exception e) {
                 activities = eventParticipantActivityRepository.findByEventParticipantEventId(eventId);
@@ -880,12 +889,18 @@ public class EventParticipantController {
                 && participantName.equals(safe(activity.getParticipantName()).trim().toLowerCase(Locale.ROOT));
     }
 
+    private static final ZoneId REPORT_ZONE = ZoneId.of("Asia/Jakarta");
+
+    static LocalDateTime reportMidnight(LocalDate day) {
+        return day.atStartOfDay(REPORT_ZONE).withZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime();
+    }
+
     private boolean isDateWithinRange(LocalDateTime dateTime, String startDate, String endDate) {
         if (dateTime == null) {
             return false;
         }
 
-        LocalDate date = dateTime.toLocalDate();
+        LocalDate date = dateTime.atZone(ZoneId.systemDefault()).withZoneSameInstant(REPORT_ZONE).toLocalDate();
         if (startDate != null && !startDate.isBlank()) {
             try {
                 if (date.isBefore(LocalDate.parse(startDate.trim()))) {

@@ -4,6 +4,7 @@ import com.crm.domain.AppUser;
 import com.crm.domain.AttendanceStatus;
 import com.crm.domain.Company;
 import com.crm.domain.Database;
+import com.crm.domain.DatabaseEmail;
 import com.crm.domain.DatabaseSource;
 import com.crm.domain.Event;
 import com.crm.domain.EventParticipant;
@@ -195,11 +196,38 @@ class EventApprovalRemarksTest {
         assertEquals(0, response("participants", "declined").path("total").asInt());
     }
 
+    @Test void hiddenNotesKeepVisiblePicAndLegacyOfficeEmailCannotCrossIntoPersonalExport() throws Exception {
+        var columns = spy(new com.crm.service.EventColumnService(null, new ObjectMapper().findAndRegisterModules()));
+        doReturn(Set.of("officeEmail", "notes")).when(columns).hidden(7L, 1L);
+        ReflectionTestUtils.setField(controller, "eventColumns", columns);
+        authenticate(Role.USER, Set.of(1L));
+        EventParticipant row = participant(1, ParticipantStatus.registered);
+        row.setNotes("[Origin: Request] [PIC: Operator] Internal only");
+        row.getDatabase().setEmails(List.of(
+                DatabaseEmail.builder().email("hidden@company.example").emailType("company").isCorporate(false).build(),
+                DatabaseEmail.builder().email("also@private.example").emailType("personal").build(),
+                DatabaseEmail.builder().email("primary@private.example").emailType("personal").isPrimary(true).build()));
+        rows.add(row);
+        var item = response("participants", "request").at("/items/0");
+        assertEquals("Operator", item.path("pic").asText());
+        assertFalse(item.has("notes"));
+        assertEquals(2, item.at("/database/emails").size());
+        var exported = response("participants/export", "request").at("/rows/0");
+        assertFalse(exported.has("Office Email"));
+        assertFalse(exported.has("Notes"));
+        assertEquals("primary@private.example", exported.path("Personal Email").asText());
+        assertEquals(3, row.getDatabase().getEmails().size());
+    }
+
     @Test void emsRegistrantsRemainAvailableForClientDecisionsAndRestorationInDataList() throws Exception {
         EventParticipantController statusController = new EventParticipantController();
         ReflectionTestUtils.setField(statusController, "eventParticipantRepository", participants);
         ReflectionTestUtils.setField(statusController, "securityHelper", security);
         ReflectionTestUtils.setField(statusController, "auditLogService", mock(AuditLogService.class));
+        var columns = spy(new com.crm.service.EventColumnService(null, new ObjectMapper().findAndRegisterModules()));
+        doReturn(Set.of("mobilePhone")).when(columns).hidden(7L, 1L);
+        ReflectionTestUtils.setField(controller, "eventColumns", columns);
+        ReflectionTestUtils.setField(statusController, "eventColumns", columns);
         mvc = standaloneSetup(controller, statusController).build();
         when(participants.findById(anyLong())).thenAnswer(invocation -> rows.stream()
                 .filter(row -> row.getId().equals(invocation.getArgument(0))).findFirst());
@@ -211,16 +239,20 @@ class EventApprovalRemarksTest {
             registration.setConfirmationStatus("pending");
             registration.setNotes(origin + " [PIC: Operator]");
             registration.getDatabase().setSource(DatabaseSource.event_registration);
+            registration.getDatabase().setMobilePhone("081234567890");
             rows.clear();
             rows.add(registration);
             assertEquals(List.of(1L), ids(response("participants", "request")));
             assertEquals(List.of(1L), ids(response("participants", "pre_event")));
             assertEquals(1, response("statistics", "request").at("/scopes/all/pendingApproval").asInt());
 
+            assertTrue(response("participants", "request").at("/items/0/database/mobilePhone").isMissingNode());
             for (String decision : List.of("approve", "decline", "approve")) {
-                mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", decision)
+                var result = mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", decision)
                                 .header("Authorization", "Bearer test"))
-                        .andExpect(status().isOk());
+                        .andExpect(status().isOk()).andReturn();
+                assertFalse(result.getResponse().getContentAsString().contains("081234567890"));
+                assertEquals("081234567890", registration.getDatabase().getMobilePhone());
                 assertEquals(List.of(1L), ids(response("participants", "request")), "The decision must remain editable");
                 assertEquals("decline".equals(decision) ? List.of() : List.of(1L), ids(response("participants", "pre_event")));
                 assertEquals("decline".equals(decision) ? List.of(1L) : List.of(), ids(response("participants", "declined")));

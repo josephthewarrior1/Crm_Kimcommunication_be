@@ -43,6 +43,7 @@ class ParticipantManualCreateTest {
         ReflectionTestUtils.setField(controller, "companyRepository", companies);
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", mock(FlaggedIdentityRepository.class));
         ReflectionTestUtils.setField(controller, "securityHelper", security);
+        ReflectionTestUtils.setField(controller, "auditLogService", org.mockito.Mockito.mock(com.crm.service.AuditLogService.class));
         ReflectionTestUtils.setField(controller, "suspiciousIdentityService", mock(SuspiciousIdentityService.class));
     }
 

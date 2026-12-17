@@ -13,6 +13,6 @@ public interface EventParticipantActivityRepository extends JpaRepository<EventP
     
     List<EventParticipantActivity> findByEventParticipantEventId(Long eventId);
 
-    @Query("SELECT a FROM EventParticipantActivity a WHERE a.eventParticipant.event.id = :eventId AND a.createdAt >= :startDate AND a.createdAt <= :endDate")
+    @Query("SELECT a FROM EventParticipantActivity a WHERE a.eventParticipant.event.id = :eventId AND a.createdAt >= :startDate AND a.createdAt < :endDate")
     List<EventParticipantActivity> findByEventIdAndDateRange(Long eventId, LocalDateTime startDate, LocalDateTime endDate);
 }

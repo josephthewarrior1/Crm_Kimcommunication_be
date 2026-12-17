@@ -172,11 +172,11 @@ class DatabaseEmailCategoryTest {
         DatabaseEmail stored = email("old@company.example", true);
         stored.setId(11L); stored.setDatabase(company);
         when(emails.findById(11L)).thenReturn(Optional.of(stored));
-        assertEquals(400, controller.updateDatabaseEmail(1L, 11L, email("changed@gmail.com", true), "test").getStatusCode().value());
+        assertEquals(400, controller.updateDatabaseEmail(1L, 11L, change("changed@gmail.com", true), "test").getStatusCode().value());
         assertEquals("old@company.example", stored.getEmail());
-        assertEquals(404, controller.updateDatabaseEmail(2L, 11L, email("changed@campus.ac.id", false), "test").getStatusCode().value());
+        assertEquals(404, controller.updateDatabaseEmail(2L, 11L, change("changed@campus.ac.id", false), "test").getStatusCode().value());
         stored.setDatabase(participant);
-        assertEquals(200, controller.updateDatabaseEmail(2L, 11L, email("changed@campus.ac.id", false), "test").getStatusCode().value());
+        assertEquals(200, controller.updateDatabaseEmail(2L, 11L, change("changed@campus.ac.id", false), "test").getStatusCode().value());
         assertEquals(DatabaseDestination.PARTICIPANT, participant.getDatabaseDestination());
     }
 
@@ -223,6 +223,10 @@ class DatabaseEmailCategoryTest {
     private static Database participant(long id, String name, String address) {
         return Database.builder().id(id).databaseDestination(DatabaseDestination.PARTICIPANT)
                 .firstName(name).isActive(true).emails(List.of(email(address, true))).build();
+    }
+
+    private static DatabaseController.EmailBatchEntry change(String address, boolean corporate) {
+        return new DatabaseController.EmailBatchEntry(null, address, null, corporate, null, null, null);
     }
 
     private static DatabaseEmail email(String address, boolean corporate) {

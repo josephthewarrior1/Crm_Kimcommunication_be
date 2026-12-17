@@ -879,8 +879,7 @@ public class ExcelImportController {
     }
 
     private static boolean isCompanyEmail(DatabaseEmail email) {
-        return "company".equalsIgnoreCase(email.getEmailType())
-                || (!"personal".equalsIgnoreCase(email.getEmailType()) && Boolean.TRUE.equals(email.getIsCorporate()));
+        return ContactEmailCategory.isCompanyType(email.getEmailType(), email.getIsCorporate());
     }
 
     private static List<DatabaseEmail> emails(Database database) {

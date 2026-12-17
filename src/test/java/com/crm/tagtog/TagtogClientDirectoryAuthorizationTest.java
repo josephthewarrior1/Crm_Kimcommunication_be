@@ -19,7 +19,7 @@ class TagtogClientDirectoryAuthorizationTest {
     private static final String TOKEN = "native-session";
     private static final String SUBJECT = "41";
     private final ObjectMapper json = new ObjectMapper();
-    private final TagtogService service = spy(new TagtogService(new TagtogProperties(), null, null, null, null));
+    private final TagtogService service = spy(new TagtogService(new TagtogProperties(), null, null, null, null, org.mockito.Mockito.mock(com.crm.service.AuditLogService.class)));
 
     @Test void nativeClientCannotReadGeneralDirectoriesOrTheEventContactPicker() throws Exception {
         identity(Role.USER, null);

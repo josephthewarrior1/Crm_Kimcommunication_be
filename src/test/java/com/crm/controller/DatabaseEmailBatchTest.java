@@ -48,6 +48,7 @@ class DatabaseEmailBatchTest {
         ReflectionTestUtils.setField(controller, "companyRepository", companies);
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", mock(FlaggedIdentityRepository.class));
         ReflectionTestUtils.setField(controller, "securityHelper", security);
+        ReflectionTestUtils.setField(controller, "auditLogService", org.mockito.Mockito.mock(com.crm.service.AuditLogService.class));
         ReflectionTestUtils.setField(controller, "suspiciousIdentityService", identities);
         when(security.getAuthenticatedUser("test")).thenReturn(user);
         when(security.hasAnyRole(user, Role.ADMIN, Role.MANAGER)).thenReturn(true);
@@ -65,6 +66,39 @@ class DatabaseEmailBatchTest {
             return email;
         });
         profile.setEmails(new ArrayList<>());
+    }
+
+    @Test void selectingANewPrimaryOnlyDemotesTheSameCategoryAndDeleteDetachesTheRow() {
+        var company = retained(profile, 1, "first@company.example", "company", true);
+        var personal = retained(profile, 2, "person@example.org", "personal", false);
+        company.setIsPrimary(true);
+        personal.setIsPrimary(true);
+        var promoted = entry(null,"second@company.example","company",true,true,false);
+        body(controller.saveDatabaseEmails(42L, request(promoted), "test"));
+        assertFalse(company.getIsPrimary());
+        assertTrue(personal.getIsPrimary());
+        DatabaseEmail next = profile.getEmails().get(2);
+        assertTrue(next.getIsPrimary());
+        assertEquals(204, controller.deleteDatabaseEmail(42L, next.getId(), "test").getStatusCode().value());
+        assertEquals(List.of(company, personal), profile.getEmails());
+        verify(emails).deleteById(next.getId());
+    }
+
+    @Test void addressOnlyUpdatePreservesPrimaryAndCategory() {
+        var existing = retained(profile, 1, "first@company.example", "company", true);
+        existing.setIsPrimary(true);
+        var change = new DatabaseController.EmailBatchEntry(null, "updated@company.example", null, null, null, null, null);
+        assertEquals(200, controller.updateDatabaseEmail(42L, 1L, change, "test").getStatusCode().value());
+        assertEquals("updated@company.example", existing.getEmail());
+        assertTrue(existing.getIsCorporate());
+        assertTrue(existing.getIsPrimary());
+    }
+
+    @Test void multipleRequestedPrimariesInOneCategoryFailBeforeWrites() {
+        var first = entry(null,"first@company.example","company",true,true,false);
+        var second = entry(null,"next@company.example","company",true,true,false);
+        assertEquals(400, controller.saveDatabaseEmails(42L, request(first, second), "test").getStatusCode().value());
+        verify(emails, never()).save(any());
     }
 
     @Test void splitDedupAndRepeatDoNotChangeUnrepresentedEmailsOrDestinations() {

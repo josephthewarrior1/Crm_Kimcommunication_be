@@ -38,6 +38,12 @@ public class EventParticipantActivity {
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
+    // Legacy rows use the same local clock as LocalDateTime.now() below.
+    @com.fasterxml.jackson.annotation.JsonGetter("createdAt")
+    public java.time.Instant activityTimestamp() {
+        return createdAt == null ? null : createdAt.atZone(java.time.ZoneId.systemDefault()).toInstant();
+    }
+
     @PrePersist
     protected void onCreate() {
         createdAt = LocalDateTime.now();
@@ -56,8 +62,8 @@ public class EventParticipantActivity {
 
     @com.fasterxml.jackson.annotation.JsonProperty("companyName")
     public String getCompanyName() {
-        if (eventParticipant != null && eventParticipant.getDatabase() != null && eventParticipant.getDatabase().getCompany() != null) {
-            return eventParticipant.getDatabase().getCompany().getName();
+        if (eventParticipant != null && eventParticipant.getDatabase() != null) {
+            return eventParticipant.getDatabase().contactOrganization();
         }
         return null;
     }

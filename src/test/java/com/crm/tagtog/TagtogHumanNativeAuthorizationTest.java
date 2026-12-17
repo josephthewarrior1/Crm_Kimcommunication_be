@@ -41,7 +41,7 @@ class TagtogHumanNativeAuthorizationTest {
         config.enabled = true; config.companyId = 7L; config.issuer = "http://127.0.0.1:8181";
         config.iamBaseUrl = config.issuer; config.clientId = "crm-local"; config.clientSecret = "test-only-secret-".repeat(3);
         config.redirectUri = "http://127.0.0.1:8188/api/tagtog/callback";
-        service = new TagtogService(config, iam, identities, sessions, users);
+        service = new TagtogService(config, iam, identities, sessions, users, org.mockito.Mockito.mock(com.crm.service.AuditLogService.class));
         user = AppUser.builder().id(17L).username("existing-native-user").roles(Set.of(Role.MANAGER)).allowedEventIds(Set.of(88L)).build();
         var link = new TagtogIdentityLink(); link.setIssuer(config.issuer); link.setSubject("41"); link.setCrmUserId(17L); link.setLinkVersion("00000000-0000-4000-8000-000000000041");
         when(identities.findByIssuerAndSubject(config.issuer, "41")).thenReturn(Optional.of(link));

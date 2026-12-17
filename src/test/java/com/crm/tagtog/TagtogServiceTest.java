@@ -28,7 +28,7 @@ class TagtogServiceTest {
         config.redirectUri = "http://127.0.0.1:8188/api/tagtog/callback";
         iam = mock(TagtogIamClient.class); identities = mock(TagtogIdentityRepository.class);
         sessions = mock(SessionTokenRepository.class); users = mock(UserRepository.class);
-        service = new TagtogService(config, iam, identities, sessions, users);
+        service = new TagtogService(config, iam, identities, sessions, users, org.mockito.Mockito.mock(com.crm.service.AuditLogService.class));
         user = AppUser.builder().id(17L).username("existing-crm-user").email("fixture@example.test").fullName("Local Fixture")
                 .password("not-a-real-password-hash").roles(Set.of(Role.MANAGER)).allowedEventIds(Set.of(88L)).build();
         link = new TagtogIdentityLink(); link.setIssuer(config.issuer); link.setSubject("41"); link.setCrmUserId(17L); link.setUpdatedAt(Instant.now());

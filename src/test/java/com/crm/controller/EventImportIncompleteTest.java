@@ -80,6 +80,21 @@ class EventImportIncompleteTest {
         verify(companies,never()).save(any());verify(groups,never()).save(any());
     }
 
+    @Test void nonAdjacentDuplicatesAreCountedTheSameInPreviewAndSave() throws Exception {
+        var batch = file(new String[]{"Alya","Demo","","081234567890",""},
+                new String[]{"Bima","Demo","bima@school.example","",""},
+                new String[]{" alya ","demo","","+62 812-3456-7890",""});
+        Map<?, ?> preview = (Map<?, ?>) controller.validateEventParticipantsImport(1L,batch,"request",null,"test").getBody();
+        var summary = (Map<?, ?>) preview.get("summary");
+        assertEquals(2, summary.get("validCount"));
+        assertEquals(1, summary.get("duplicateCount"));
+        assertEquals("duplicate", ((Map<?, ?>) ((List<?>) preview.get("rows")).get(2)).get("status"));
+        assertTrue(contacts.isEmpty());
+        Map<?, ?> saved = (Map<?, ?>) controller.importEventParticipants(1L,batch,"request",null,"test").getBody();
+        assertEquals(summary.get("validCount"), saved.get("addedParticipants"));
+        assertEquals(summary.get("duplicateCount"), saved.get("skippedParticipants"));
+    }
+
     @Test void phoneOnlyDuplicatesWithinFileAndAcrossEventsReuseTheExactNamedProfile() throws Exception {
         var batch=file(new String[]{"Alya","Demo","","081234567890",""},new String[]{"Alya","Demo","","+62 812-3456-7890",""});
         assertEquals(200,controller.importEventParticipants(1L,batch,"request",null,"test").getStatusCode().value());

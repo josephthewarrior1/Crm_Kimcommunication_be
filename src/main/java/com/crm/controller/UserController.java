@@ -4,6 +4,7 @@ import com.crm.domain.AppUser;
 import com.crm.domain.Role;
 import com.crm.repository.UserRepository;
 import com.crm.service.SecurityHelper;
+import com.crm.service.EventColumnService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -23,6 +24,8 @@ public class UserController {
 
     @Autowired
     private UserRepository userRepository;
+
+    @Autowired private com.crm.repository.SessionTokenRepository sessions;
 
     @Autowired
     private SecurityHelper securityHelper;
@@ -158,6 +161,7 @@ public class UserController {
     }
 
     @DeleteMapping("/{id}")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> deleteUser(
             @PathVariable Long id,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
@@ -177,10 +181,44 @@ public class UserController {
         }
 
         if (userRepository.existsById(id)) {
-            userRepository.deleteById(id);
+            try {
+                sessions.deleteByUserId(id);
+                userRepository.deleteById(id);
+                userRepository.flush();
+            } catch (org.springframework.dao.DataIntegrityViolationException referenced) {
+                throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,
+                        "Akun masih terhubung dengan data lain dan belum bisa dihapus.");
+            }
             return ResponseEntity.noContent().build();
         }
         return ResponseEntity.notFound().build();
+    }
+
+    @Autowired private EventColumnService eventColumns;
+    @Autowired private com.crm.repository.EventRepository events;
+
+    @GetMapping("/{id}/event-columns")
+    public ResponseEntity<?> getEventColumns(@PathVariable Long id, @RequestParam(required = false) Long eventId,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        AppUser user = securityHelper.getAuthenticatedUser(authHeader);
+        if (user == null) return ResponseEntity.status(401).build();
+        if (!securityHelper.hasRole(user, Role.ADMIN)) return ResponseEntity.status(403).build();
+        if (!userRepository.existsById(id) || eventId != null && !events.existsById(eventId))
+            return ResponseEntity.notFound().build();
+        return ResponseEntity.ok(EventColumnService.config(eventColumns.hidden(id, eventId)));
+    }
+
+    @PutMapping("/{id}/event-columns")
+    public ResponseEntity<?> saveEventColumns(@PathVariable Long id, @RequestParam(required = false) Long eventId,
+            @RequestBody Map<String, Object> columns,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        AppUser user = securityHelper.getAuthenticatedUser(authHeader);
+        if (user == null) return ResponseEntity.status(401).build();
+        if (!securityHelper.hasRole(user, Role.ADMIN)) return ResponseEntity.status(403).build();
+        if (!userRepository.existsById(id) || eventId != null && !events.existsById(eventId))
+            return ResponseEntity.notFound().build();
+        if (!eventColumns.save(id, eventId, columns)) return ResponseEntity.badRequest().body("Pengaturan kolom tidak valid.");
+        return ResponseEntity.ok(columns);
     }
 
     @PutMapping("/{id}/allowed-events")

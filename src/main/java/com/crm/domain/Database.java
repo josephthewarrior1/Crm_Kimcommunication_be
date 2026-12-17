@@ -125,8 +125,26 @@ public class Database {
 
     @com.fasterxml.jackson.annotation.JsonProperty("isActive")
     @Column(name = "is_active", nullable = false)
-    @Builder.Default
-    private Boolean isActive = true;
+    private Boolean isActive;
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @Column(name = "active_before_restriction")
+    private Boolean activeBeforeRestriction;
+
+    public String contactOrganization() {
+        return databaseDestination == DatabaseDestination.PARTICIPANT ? institutionName : company == null ? null : company.getName();
+    }
+
+    public void restrictContact() {
+        if (activeBeforeRestriction == null) activeBeforeRestriction = !Boolean.FALSE.equals(isActive);
+        isActive = false;
+    }
+
+    public void releaseContact() {
+        // Existing holds created before this field was added used to reactivate on release.
+        isActive = !Boolean.FALSE.equals(activeBeforeRestriction);
+        activeBeforeRestriction = null;
+    }
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;

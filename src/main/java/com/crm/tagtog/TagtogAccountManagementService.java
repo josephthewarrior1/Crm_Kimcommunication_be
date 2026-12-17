@@ -282,11 +282,13 @@ public class TagtogAccountManagementService {
     }
 
     private List<String> nativeRoles(long id, boolean lock) {
+        // The identity link is already locked for edits. Only lock role rows
+        // so the application needs no UPDATE privilege on the user profile.
         return db.queryForList("""
                 SELECT r.role FROM public.user_roles r
                 JOIN public.app_users u ON u.id=r.user_id
                 WHERE u.id=? ORDER BY r.role
-                """ + (lock ? " FOR UPDATE" : ""), String.class, id);
+                """ + (lock ? " FOR UPDATE OF r" : ""), String.class, id);
     }
 
     private Map<String, Object> onboardResult(String subject, long id, boolean suspended) {

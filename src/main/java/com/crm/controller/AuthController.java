@@ -169,13 +169,15 @@ public class AuthController {
     @GetMapping("/me")
     public ResponseEntity<?> getCurrentUser(
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        if (tagtogConfig != null && tagtogConfig.enabled) {
+            var profile = tagtogService.currentUser(com.crm.tagtog.TagtogService.bearer(authHeader));
+            return ResponseEntity.ok().header("Cache-Control", "no-store").body(profile);
+        }
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Unauthorized");
         }
 
-        if (tagtogConfig != null && tagtogConfig.enabled)
-            return ResponseEntity.ok().header("Cache-Control", "no-store").body(com.crm.tagtog.TagtogService.userView(currentUser));
         return ResponseEntity.ok(currentUser);
     }
 

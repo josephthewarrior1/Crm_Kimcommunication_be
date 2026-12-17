@@ -138,6 +138,43 @@ class TagtogServiceTest {
         verify(iam, times(1)).check("41", SID);
     }
 
+    @Test void pmsImportFollowsTheActiveOfficePackageWithoutBlockingCrmOrEms() throws Exception {
+        bound();
+        var grant = (com.fasterxml.jackson.databind.node.ObjectNode) access(true, true, "CRM", true, true, true, true);
+        grant.put("actorType", "HUMAN");
+        when(iam.check("41", SID)).thenReturn(grant);
+        String base = "/api/integrations/tagtog/project-import/";
+        for (var roles : List.of(Set.of(Role.MANAGER), Set.of(Role.ADMIN))) {
+            user.setRoles(roles);
+            grant.putArray("officeApplications").add("CRM").add("PMS");
+            var profile = service.currentUser(TOKEN);
+            assertEquals(true, profile.get("pmsIncluded"));
+            assertFalse(profile.containsKey("officeApplications"));
+            assertFalse(profile.containsKey("password"));
+            for (String route : List.of("access", "preview", "apply"))
+                assertSame(user, service.authorize(TOKEN, route.equals("access") ? "GET" : "POST", base + route));
+
+            grant.putArray("officeApplications").add("CRM").add("EMS");
+            assertEquals(false, service.currentUser(TOKEN).get("pmsIncluded"));
+            for (String route : List.of("access", "preview", "apply")) {
+                var error = assertThrows(TagtogException.class,
+                        () -> service.authorize(TOKEN, route.equals("access") ? "GET" : "POST", base + route));
+                assertEquals(403, error.status);
+                assertEquals("PMS_PACKAGE_REQUIRED", error.code);
+            }
+            assertSame(user, service.authorize(TOKEN, "POST", "/api/events"));
+            assertSame(user, service.authorize(TOKEN, "POST", "/api/events/7/sync-ems/preview"));
+        }
+        for (String raw : List.of("null", "[]", "[\"PMS\"]", "[\"CRM\",\"pms\"]", "{\"a\":\"CRM\",\"b\":\"PMS\"}")) {
+            grant.set("officeApplications", JSON.readTree(raw));
+            assertEquals(false, service.currentUser(TOKEN).get("pmsIncluded"));
+            status(403, () -> service.authorize(TOKEN, "POST", base + "apply"));
+        }
+        grant.remove("officeApplications");
+        assertEquals(false, service.currentUser(TOKEN).get("pmsIncluded"));
+        status(403, () -> service.authorize(TOKEN, "GET", base + "access"));
+    }
+
     @Test void legacyUnboundWrongIssuerRevokedAndExpiredSessionsFailClosed() {
         var session=bound(); session.setTagtogSessionId(null);
         status(401, () -> service.authorize(TOKEN, "GET", "/api/databases"));
@@ -306,6 +343,7 @@ class TagtogServiceTest {
         var machine=TagtogServiceScopeTest.machine("SYNC",7);grant.set("actorType",machine.get("actorType"));grant.set("serviceScope",machine.get("serviceScope"));
         when(iam.check("41",SID)).thenReturn(grant);service.exchange(CODE,VERIFIER,config.redirectUri);bound();
         assertSame(user,service.authorize(TOKEN,"GET","/api/integrations/tagtog/projects/10/link"));
+        status(403, () -> service.currentUser(TOKEN));
         for(String route:List.of("/api/auth/me","/api/databases","/api/events/200","/api/integrations/tagtog/projects/11/link"))status(403,()->service.authorize(TOKEN,"GET",route));
         ((com.fasterxml.jackson.databind.node.ObjectNode)grant.path("serviceScope")).put("mode","SETUP");assertNotNull(service.identity(TOKEN).scope());status(403,()->service.authorize(TOKEN,"POST","/api/integrations/tagtog/projects/apply"));
         user.setRoles(Set.of(Role.ADMIN));status(403,()->service.identity(TOKEN));

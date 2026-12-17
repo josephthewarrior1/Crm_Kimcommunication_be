@@ -106,6 +106,18 @@ public class TagtogService {
     }
     @Transactional(readOnly = true)
     public AppUser authorize(String token, String method, String path) {
+        return authorizedIdentity(token, method, path).user();
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> currentUser(String token) {
+        var identity = authorizedIdentity(token, "GET", "/api/auth/me");
+        var profile = userView(identity.user());
+        profile.put("pmsIncluded", hasPmsPackage(identity.access()));
+        return profile;
+    }
+
+    private NativeIdentity authorizedIdentity(String token, String method, String path) {
         var identity=identity(token);
         requirePermission(identity.access(),identity.subject(),method,path);
         if (identity.scope() != null) {
@@ -113,7 +125,20 @@ public class TagtogService {
         } else {
             requireNativeDirectoryRole(identity.user(), path);
         }
-        return identity.user();
+        if (path.startsWith("/api/integrations/tagtog/project-import/") && !hasPmsPackage(identity.access()))
+            throw new TagtogException(403, "PMS_PACKAGE_REQUIRED", "Sinkronisasi memerlukan paket dengan PMS aktif.");
+        return identity;
+    }
+
+    private static boolean hasPmsPackage(JsonNode access) {
+        var apps = access.path("officeApplications");
+        if (!apps.isArray() || !"HUMAN".equals(access.path("actorType").textValue())) return false;
+        boolean crm = false, pms = false;
+        for (var app : apps) {
+            crm |= "CRM".equals(app.textValue());
+            pms |= "PMS".equals(app.textValue());
+        }
+        return crm && pms;
     }
 
     private static void requireNativeDirectoryRole(AppUser user, String path) {

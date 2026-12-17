@@ -52,8 +52,9 @@ class TagtogControllerTest {
         ReflectionTestUtils.setField(auth,"tagtogService",service);ReflectionTestUtils.setField(auth,"securityHelper",security);
         String token="t".repeat(43);String header="Bearer "+token;
         var user=AppUser.builder().id(17L).username("existing-user").email("local@example.test").password("not-a-real-hash").roles(Set.of(Role.USER)).allowedEventIds(Set.of(88L)).build();
-        when(security.getAuthenticatedUser(header)).thenReturn(user);
+        when(service.currentUser(token)).thenReturn(TagtogService.userView(user));
         Map<?,?> view=(Map<?,?>)auth.getCurrentUser(header).getBody();assertEquals(17L,view.get("id"));assertFalse(view.containsKey("password"));
+        verifyNoInteractions(security);
         assertEquals("not-a-real-hash",user.getPassword());
         assertEquals(200,auth.logout(header,"123").getStatusCode().value());verify(service).logout(token);
         auth.logout(null,"123");verify(service).logout(null);

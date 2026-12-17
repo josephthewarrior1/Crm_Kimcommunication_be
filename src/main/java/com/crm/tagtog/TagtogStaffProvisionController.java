@@ -119,8 +119,9 @@ public class TagtogStaffProvisionController {
         String role = body == null || body.isObject() && body.isEmpty()
                 ? Role.MANAGER.name() : body.path("initialRole").textValue();
         if (!query.isEmpty() || (body != null && (!body.isObject() || body.size() > 1))
-                || !TagtogAccountManagementService.supportsOfficeStaffRole(role)) {
-            throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select a CRM client or office PIC role");
+                || !(TagtogAccountManagementService.supportsOfficeStaffRole(role)
+                || Role.ADMIN.name().equals(role) && accounts.canAssignOfficeAdmin())) {
+            throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select an available CRM role for this office");
         }
         var identity = iam.crmOfficeStaff(authorization, subject);
         owner.verify();

@@ -111,7 +111,23 @@ class TagtogOfficeStaffProvisionTest {
         assertEquals(400, assertThrows(TagtogException.class,
                 () -> api.provisionOfficeStaff("41", AUTH, Map.of("role", "ADMIN"), null)).status);
         assertTrue(requests.isEmpty());
-        verifyNoInteractions(owner, accounts);
+        verify(accounts).canAssignOfficeAdmin();
+        verifyNoMoreInteractions(accounts);
+        verifyNoInteractions(owner);
+    }
+
+    @Test void adminRequiresAnEnabledOfficeAndAnExactOwnerAndStaffMatch() {
+        when(accounts.canAssignOfficeAdmin()).thenReturn(true);
+        var admin = json.createObjectNode().put("initialRole", "ADMIN");
+        var identity = new TagtogIamClient.StaffIdentity(5, "qa.staff@office.example.test", "QA Staff");
+        api.provisionOfficeStaff("41", AUTH, Map.of(), admin);
+        var order = inOrder(owner, accounts);
+        order.verify(owner).verify();
+        order.verify(accounts).onboard("41", identity, null, Role.ADMIN);
+        actor = OWNER.replace("\"id\":7", "\"id\":8");
+        assertEquals(403, assertThrows(TagtogException.class,
+                () -> api.provisionOfficeStaff("41", AUTH, Map.of(), admin)).status);
+        verify(accounts, times(1)).onboard(anyString(), any(), any(), any());
     }
 
     @Test void rejectsMissingCredentialsNonOwnersForeignOwnersAndSelf() {

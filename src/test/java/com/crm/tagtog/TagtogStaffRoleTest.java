@@ -51,6 +51,7 @@ public class TagtogStaffRoleTest {
     private final DriverManagerDataSource source = new DriverManagerDataSource(
             "jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");
     private final JdbcTemplate db = new JdbcTemplate(source);
+    private final TagtogProperties config = new TagtogProperties();
     private HttpServer iam;
     private MockMvc http;
     private volatile String caller = ADMIN;
@@ -85,7 +86,6 @@ public class TagtogStaffRoleTest {
             try (var out = exchange.getResponseBody()) { out.write(data); }
         });
         iam.start();
-        var config = new TagtogProperties();
         config.enabled = true;
         config.companyId = 7L;
         config.clientId = "crm-local";
@@ -149,6 +149,40 @@ public class TagtogStaffRoleTest {
         assertEquals(List.of("MANAGER"), roles());
         assertEquals(List.of(21L,22L), db.queryForList("SELECT event_id FROM user_allowed_events WHERE user_id=82 ORDER BY event_id", Long.class));
         assertEquals(2, db.queryForObject("SELECT COUNT(*) FROM tagtog_crm_account_changes WHERE issuer='fixture' AND subject='26' AND native_id=82 AND actor_subject=2 AND action='role'", Integer.class));
+    }
+
+    @Test void enabledOfficePickerRetainsOnlyCurrentSessionsOfThisIdentityAndRequiresAnotherAdmin() throws Exception {
+        config.officeAppAdmins = true;
+        db.execute("""
+                CREATE TABLE session_tokens(id int PRIMARY KEY, tagtog_issuer varchar, tagtog_subject varchar,
+                    user_id bigint, tagtog_company_id bigint, tagtog_mapping_version varchar, tagtog_revoked boolean,
+                    tagtog_session_id varchar, tagtog_expires_at timestamp with time zone, expires_at timestamp)
+                """);
+        for (int id=1; id<=10; id++) {
+            db.update("""
+                    INSERT INTO session_tokens VALUES (?,?,?,?,?,?,?,?,DATEADD('DAY',?,CURRENT_TIMESTAMP),
+                      DATEADD('DAY',?,CURRENT_TIMESTAMP))
+                    """,id,id==2?"other":"fixture",id==3?"31":"26",id==4?83:82,id==5?8:7,id==6?"stale":"original",
+                    id==7,id==8?null:"fixture-session-"+id,id==9?-1:1,id==10?-1:1);
+        }
+        var before = officeRead();
+        assertEquals(3,before.path("options").size());
+        officeUpdate(before,"ADMIN").andExpect(status().isOk()).andExpect(jsonPath("$.role").value("ADMIN"));
+        assertEquals(List.of("ADMIN"),roles());
+        String version = db.queryForObject("SELECT link_version FROM tagtog_identity_links WHERE crm_user_id=82",String.class);
+        assertNotEquals("original",version);
+        assertEquals(List.of(1),db.queryForList("SELECT id FROM session_tokens WHERE tagtog_mapping_version=?",Integer.class,version));
+        officeUpdate(before,"USER").andExpect(status().isConflict());
+        var promoted = officeRead();
+        officeUpdate(promoted,"MANAGER").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CRM_LAST_ADMIN"));
+        db.update("UPDATE tagtog_identity_links SET management_suspended=false WHERE crm_user_id=83");
+        officeUpdate(promoted,"MANAGER").andExpect(status().isOk());
+        assertEquals(List.of("MANAGER"),roles());
+        String next = db.queryForObject("SELECT link_version FROM tagtog_identity_links WHERE crm_user_id=82",String.class);
+        assertNotEquals(version,next);
+        assertEquals(List.of(1),db.queryForList("SELECT id FROM session_tokens WHERE tagtog_mapping_version=?",Integer.class,next));
+        assertEquals(List.of(21L,22L), db.queryForList("SELECT event_id FROM user_allowed_events WHERE user_id=82 ORDER BY event_id",Long.class));
     }
 
     @Test void officeAdminCannotPromoteOrChangeProtectedProfiles() throws Exception {

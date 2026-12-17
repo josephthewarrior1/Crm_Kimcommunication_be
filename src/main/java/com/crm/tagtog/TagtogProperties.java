@@ -5,6 +5,8 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class TagtogProperties {
+    /** Enable only on a verified, single-office deployment. Never grants IAM or platform roles. */
+    @Value("${TAGTOG_OFFICE_APP_ADMINS:false}") public boolean officeAppAdmins;
     @Value("${tagtog.sso.enabled:${TAGTOG_SSO_ENABLED:false}}") public boolean enabled;
     @Value("${tagtog.sso.iam-base-url:${TAGTOG_IAM_BASE_URL:http://127.0.0.1:8181}}") public String iamBaseUrl;
     @Value("${tagtog.profile.iam-base-url:${TAGTOG_PROFILE_IAM_BASE_URL:}}") public String profileIamBaseUrl;

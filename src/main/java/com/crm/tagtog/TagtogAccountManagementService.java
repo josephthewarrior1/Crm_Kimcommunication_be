@@ -52,6 +52,10 @@ public class TagtogAccountManagementService {
     private static final List<RoleOption> OFFICE_STAFF_ROLES = STAFF_ROLES.stream()
             .filter(option -> supportsOfficeStaffRole(option.code())).toList();
 
+    boolean canAssignOfficeAdmin() {
+        return config.officeAppAdmins && config.enabled && config.companyId != null && config.companyId > 0;
+    }
+
     static boolean supportsStaffRole(String code) {
         return STAFF_ROLES.stream().anyMatch(option -> option.code().equals(code));
     }
@@ -185,10 +189,10 @@ public class TagtogAccountManagementService {
         } else if (link.suspended() || roles.isEmpty()) state = "inactive";
         else state = "ready";
         String version = snapshotVersion("crm-staff-role-v1", config.issuer, config.companyId, subject, link, roles);
-        if (office && roles.contains(Role.ADMIN.name())) {
+        if (office && !canAssignOfficeAdmin() && roles.contains(Role.ADMIN.name())) {
             return new StaffRole(subject, "conflict", Role.ADMIN.name(), version, List.of());
         }
-        return new StaffRole(subject, state, effective, version, office ? OFFICE_STAFF_ROLES : STAFF_ROLES);
+        return new StaffRole(subject, state, effective, version, office && !canAssignOfficeAdmin() ? OFFICE_STAFF_ROLES : STAFF_ROLES);
     }
 
     @Transactional
@@ -212,7 +216,7 @@ public class TagtogAccountManagementService {
         long id = link.nativeId();
         List<String> roles = nativeRoles(id, true);
         // Check the locked native role set, even when another administrator promoted the target since GET.
-        if (office && (!supportsOfficeStaffRole(role.name()) || roles.contains(Role.ADMIN.name()))) {
+        if (!supportsStaffRole(role.name()) || office && !canAssignOfficeAdmin() && (!supportsOfficeStaffRole(role.name()) || roles.contains(Role.ADMIN.name()))) {
             throw new TagtogException(403, "CRM_OFFICE_ROLE_PROTECTED", "Only a TAGTOG super administrator can change CRM administrator access");
         }
         StaffRole current = roleDocument(subject, link, roles, office);
@@ -231,12 +235,21 @@ public class TagtogAccountManagementService {
                 throw new TagtogException(409, "CRM_LAST_ADMIN", "Assign another active CRM administrator first");
             }
         }
-        // The link stays attached. Rotate its revision so sessions containing old permissions cannot continue.
+        // Rotate the revision for stale forms. Only sessions for the unchanged binding
+        // can follow a role-only edit. Each request loads current roles and rechecks IAM.
         String revision = UUID.randomUUID().toString();
         if (db.update("""
                 UPDATE public.tagtog_identity_links SET link_version=?, updated_at=CURRENT_TIMESTAMP
                 WHERE issuer=? AND subject=? AND crm_user_id=? AND link_version=? AND management_suspended=false
                 """, revision, config.issuer, subject, id, link.revision()) != 1) throw stale();
+        if (canAssignOfficeAdmin()) {
+            db.update("""
+                    UPDATE public.session_tokens SET tagtog_mapping_version=?
+                    WHERE tagtog_issuer=? AND tagtog_subject=? AND user_id=? AND tagtog_company_id=?
+                      AND tagtog_mapping_version=? AND NOT tagtog_revoked AND tagtog_session_id IS NOT NULL
+                      AND tagtog_expires_at>CURRENT_TIMESTAMP AND expires_at>(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+                    """, revision, config.issuer, subject, id, config.companyId, link.revision());
+        }
         if (db.update("DELETE FROM public.user_roles WHERE user_id=?", id) != roles.size()) throw stale();
         db.update("INSERT INTO public.user_roles(user_id,role) VALUES (?,?)", id, role.name());
         db.update("INSERT INTO public.tagtog_crm_account_changes(issuer,subject,native_id,actor_subject,action) VALUES (?,?,?,?,?)",

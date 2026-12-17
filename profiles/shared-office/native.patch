@@ -117,31 +117,59 @@
      }
  
      public String profileSubject(String authorization) {
-@@ -146,7 +156,7 @@
+@@ -157,16 +167,21 @@
          } catch (RuntimeException ex) { throw unavailable(); }
      }
  
 -    public StaffIdentity crmOfficeStaff(String authorization, String subject) {
+-        var access = officeStaffAccess(authorization, subject, true);
++    private static void requireStaffOffice(JsonNode id, long office) {
++        if (office <= 0 || !id.isIntegralNumber() || !id.canConvertToLong() || id.longValue() != office)
++            throw officeStaffDenied();
++    }
++
 +    public StaffIdentity crmOfficeStaff(String authorization, String subject, long office) {
++        var access = officeStaffAccess(authorization, subject, true, office);
+         return verifiedStaffIdentity(access.actorId(), access.member());
+     }
+ 
+     public long officeStaffRoleActor(String authorization, String subject, boolean writing) {
+-        return officeStaffAccess(authorization, subject, writing).actorId();
+-    }
+-
+-    private StaffAccess officeStaffAccess(String authorization, String subject, boolean requireCrm) {
++        return officeStaffAccess(authorization, subject, writing, config.companyId).actorId();
++    }
++
++    private StaffAccess officeStaffAccess(String authorization, String subject, boolean requireCrm, long office) {
          config.requireEnabled();
          if (authorization == null || !authorization.startsWith("Bearer ")
                  || authorization.length() <= 7 || authorization.length() > 8192) {
-@@ -164,11 +174,13 @@
+@@ -184,11 +199,11 @@
                      || !actor.path("officeAdmin").isBoolean() || !actor.path("officeAdmin").booleanValue()
                      || actor.path("platformAdmin").asBoolean(false) || actor.path("passwordChangeRequired").asBoolean(false)
                      || subject.equals(actorId.asText())) throw officeStaffDenied();
 -            TagtogCompanyScope.requireIdentity(config, actor);
-+            if (!actor.path("company").path("id").isIntegralNumber() || actor.path("company").path("id").asLong() != office)
-+                throw officeStaffDenied();
++            requireStaffOffice(actor.path("company").path("id"), office);
  
              // IAM independently checks the caller's current office grant when returning its roster.
              JsonNode directory = profileGet("/api/office/staff", authorization);
 -            TagtogCompanyScope.requireIdentity(config, directory);
-+            if (!directory.path("company").path("id").isIntegralNumber() || directory.path("company").path("id").asLong() != office)
-+                throw officeStaffDenied();
++            requireStaffOffice(directory.path("company").path("id"), office);
              if (!includesCrm(directory.path("applications"))) throw officeStaffDenied();
              JsonNode roster = directory.path("users");
              if (!roster.isArray()) throw unavailable();
+@@ -205,8 +220,8 @@
+                     || (staff.has("actorType") && !"HUMAN".equals(staff.path("actorType").textValue()))
+                     || staff.path("platformAdmin").asBoolean(false)) throw officeStaffDenied();
+             // OfficeDirectory scopes the entire roster. Never accept conflicting per-member scope.
+-            if (staff.has("company")) TagtogCompanyScope.requireIdentity(config, staff);
+-            if (staff.has("companyId")) TagtogCompanyScope.requireAccess(config, staff);
++            if (staff.has("company")) requireStaffOffice(staff.path("company").path("id"), office);
++            if (staff.has("companyId")) requireStaffOffice(staff.path("companyId"), office);
+ 
+             JsonNode policy = staff.path("packageAccess");
+             JsonNode applications = policy.path("applications");
 --- a/src/main/java/com/crm/tagtog/TagtogInstanceOwnerVerifier.java
 +++ b/src/main/java/com/crm/tagtog/TagtogInstanceOwnerVerifier.java
 @@ -4,33 +4,31 @@
@@ -217,22 +245,23 @@
  }
 --- a/src/main/java/com/crm/tagtog/TagtogService.java
 +++ b/src/main/java/com/crm/tagtog/TagtogService.java
-@@ -27,11 +27,13 @@
-     private final TagtogIdentityRepository identities;
+@@ -28,12 +28,14 @@
      private final SessionTokenRepository sessions;
      private final UserRepository users;
+     private final com.crm.service.AuditLogService audit;
 +    private final OfficeMembership offices;
  
      public TagtogService(TagtogProperties config, TagtogIamClient iam, TagtogIdentityRepository identities,
--                         SessionTokenRepository sessions, UserRepository users) {
-+                         SessionTokenRepository sessions, UserRepository users, OfficeMembership offices) {
+-                         SessionTokenRepository sessions, UserRepository users, com.crm.service.AuditLogService audit) {
++                         SessionTokenRepository sessions, UserRepository users, com.crm.service.AuditLogService audit, OfficeMembership offices) {
+         this.audit = audit;
          this.config = config; this.iam = iam; this.identities = identities;
          this.sessions = sessions; this.users = users;
 +        this.offices = offices;
      }
  
      @Transactional
-@@ -50,14 +52,15 @@
+@@ -52,14 +54,15 @@
              throw loginRequired();
          JsonNode access = iam.check(subject, centralSession);
          requirePermission(access, subject, "GET", "/api/auth/me");
@@ -252,15 +281,16 @@
          if (link.getLinkVersion() == null) throw loginRequired();
          Instant expires = started.plusSeconds(Math.min(ttl, java.time.Duration.ofDays(180).toSeconds()));
          if (!expires.isAfter(Instant.now())) throw loginRequired();
-@@ -67,14 +70,14 @@
+@@ -69,7 +72,7 @@
                  .expiresAt(LocalDateTime.ofInstant(expires, ZoneOffset.UTC)).tagtogIssuer(config.issuer)
                  .tagtogSubject(subject).tagtogSessionId(centralSession).tagtogExpiresAt(expires)
                  .tagtogMappingVersion(link.getLinkVersion())
 -                .tagtogCompanyId(config.companyId)
 +                .tagtogCompanyId(office)
                  .tagtogRevoked(false).build());
-         Map<String, Object> result = new LinkedHashMap<>();
-         result.put("token", token); result.put("expiresAt", expires);
+         audit.recordUserAction(user, "AUTH", "LOGIN", null, "Session Login",
+                 "Pengguna '" + user.getUsername() + "' berhasil login melalui TAGTOG.");
+@@ -78,7 +81,7 @@
          result.put("userId", user.getId()); result.put("username", user.getUsername());
          result.put("email", user.getEmail()); result.put("fullName", user.getFullName());
          result.put("roles", user.getRoles()); result.put("allowedEventIds", user.getAllowedEventIds());
@@ -269,7 +299,7 @@
          return result;
      }
  
-@@ -90,14 +93,17 @@
+@@ -94,14 +97,17 @@
                  || session.getTagtogExpiresAt() == null || !session.getTagtogExpiresAt().isAfter(now)
                  || session.getExpiresAt() == null || !session.getExpiresAt().isAfter(LocalDateTime.ofInstant(now, ZoneOffset.UTC))
                  || session.getTagtogSubject() == null || session.getTagtogSessionId() == null || session.getTagtogMappingVersion() == null
@@ -337,8 +367,8 @@
 +        return ResponseEntity.ok().header("Cache-Control", "no-store").body(result);
      }
  
-     @PostMapping("/api/tagtog/admin/links/{subject}/provision")
-@@ -52,6 +68,7 @@
+     @GetMapping("/api/tagtog/admin/links/{subject}/role")
+@@ -112,6 +128,7 @@
      }
  
      @PostMapping("/api/tagtog/office/staff/{subject}/provision")
@@ -346,9 +376,9 @@
      public ResponseEntity<Map<String,Object>> provisionOfficeStaff(@PathVariable String subject,
              @RequestHeader(value="Authorization", required=false) String authorization,
              @RequestParam Map<String,String> query, @RequestBody(required=false) JsonNode body) {
-@@ -59,10 +76,14 @@
-         if (!query.isEmpty() || (body != null && (!body.isObject() || !body.isEmpty()))) {
-             throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select only the office staff account");
+@@ -123,10 +140,14 @@
+                 || Role.ADMIN.name().equals(role) && accounts.canAssignOfficeAdmin())) {
+             throw new TagtogException(400, "CRM_OFFICE_PROFILE_INPUT_INVALID", "Select an available CRM role for this office");
          }
 -        var identity = iam.crmOfficeStaff(authorization, subject);
 -        owner.verify();
@@ -356,10 +386,10 @@
 +        if (!"OWNER".equals(access.path("officeMemberRole").asText())) throw OfficeMembership.denied();
 +        long office = OfficeMembership.company(access);
 +        var identity = iam.crmOfficeStaff(authorization, subject, office);
-+        long id = offices.provision(office, subject, identity.email(), identity.name(), "MANAGER");
++        long id = offices.provision(office, subject, identity.email(), identity.name(), role);
 +        var roles = database.queryForList("SELECT role FROM public.user_roles WHERE user_id=? ORDER BY role", String.class, id);
          return ResponseEntity.ok().header("Cache-Control", "no-store")
--                .body(accounts.onboard(subject, identity, null, Role.MANAGER));
+-                .body(accounts.onboard(subject, identity, null, Role.valueOf(role)));
 +                .body(Map.of("subject", subject, "crmUserId", id, "roles", roles, "active", !roles.isEmpty()));
      }
  

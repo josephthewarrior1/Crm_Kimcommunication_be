@@ -120,10 +120,10 @@ class EventImportIncompleteTest {
         verify(companies,never()).save(any());
     }
 
-    @Test void bothMissingOrInvalidFilledIdentityFieldsRejectBeforeAnyWrites() throws Exception {
-        for(String[] row:List.of(new String[]{"Alya","","","",""},
-                new String[]{"Alya","","broken@","081234567890",""},new String[]{"Alya","","alya@example.org","123",""},
-                new String[]{"Alya","","alya@example.org","+",""},new String[]{"Alya","","alya@example.org","call 081234567890",""})){
+    @Test void noValidChannelRejectsBeforeAnyWrites() throws Exception {
+        for (String[] row : List.of(new String[]{"Alya", "", "", "", ""},
+                new String[]{"Alya", "", "broken@", "123", ""}, new String[]{"Alya", "", "broken@", "+", ""},
+                new String[]{"Alya", "", "", "call 081234567890", ""})) {
             var file=file(row); assertEquals("error",previewRow(file).get("status"));
             assertEquals(400,controller.importEventParticipants(1L,file,"request",null,"test").getStatusCode().value());
         }
@@ -227,17 +227,23 @@ class EventImportIncompleteTest {
         assertEquals("error",previewRow(file(new String[]{"Alya","Demo","- bad address@example.org","",""})).get("status"));
     }
 
-    @Test void invalidMembersAndOverlongMobileOrOfficePhoneListsBlockTheWholeBatch() throws Exception {
+    @Test void badTokensAreDroppedWithoutInventingNumbersOrExceedingStorageLimits() throws Exception {
         String oversized="111111111111111, 222222222222222, 333333333333333, 444444444444444";
-        for(String phone:List.of("081287772967, call 0811909939","081287772967 / 123","081287772967, +","081287772967,",oversized)){
-            var batch=file(new String[]{"Alya","Demo","alya@example.org",phone,""});
-            assertEquals("error",previewRow(batch).get("status"));
-            assertEquals(400,controller.importEventParticipants(1L,batch,"request",null,"test").getStatusCode().value());
+        for (String phone : List.of("081287772967, call 0811909939", "081287772967 / 123", "081287772967, +", "081287772967,")) {
+            var row = previewRow(file(new String[]{"Alya", "Demo", "alya@example.org", phone, ""}));
+            assertEquals("valid", row.get("status"));
+            assertEquals("081287772967", row.get("mobilePhone"));
+            assertEquals(true, row.get("ignoredInvalidValues"));
         }
-        for(String office:List.of("0211234567; ext 12",oversized)){
-            var batch=workbook(new String[]{"First Name","Company Email Address","Office Phone"},new String[]{"Alya","alya@example.org",office});
-            assertEquals("error",previewRow(batch).get("status"));
-            assertEquals(400,controller.importEventParticipants(1L,batch,"request",null,"test").getStatusCode().value());
+        var tooLong = file(new String[]{"Alya", "Demo", "alya@example.org", oversized, ""});
+        assertEquals("error", previewRow(tooLong).get("status"));
+        assertEquals(400, controller.importEventParticipants(1L, tooLong, "request", null, "test").getStatusCode().value());
+        for (String office : List.of("0211234567; ext 12", oversized)) {
+            var batch = workbook(new String[]{"First Name", "Company Email Address", "Office Phone"},
+                    new String[]{"Alya", "alya@example.org", office});
+            var row = previewRow(batch);
+            assertEquals("valid", row.get("status"));
+            assertEquals(true, row.get("ignoredInvalidValues"));
         }
         oldContact("Alya","Demo","alya@example.org","111111111111111,222222222222222,333333333333333");
         var mergedTooLong=file(new String[]{"Alya","Demo","alya@example.org","444444444444444",""});
@@ -339,7 +345,12 @@ class EventImportIncompleteTest {
             assertEquals(1,((Map<?,?>)body.get("summary")).get("errorCount"));
             var row=(Map<?,?>)((List<?>)body.get("rows")).get(unnamedFirst?0:2);
             assertTrue(row.get("issues").toString().contains("beberapa profil di file ini"));
-            assertEquals(400,controller.importEventParticipants(1L,batch,"request",null,"test").getStatusCode().value());
+            var saved = controller.importEventParticipants(1L,batch,"request",null,"test");
+            assertEquals(200,saved.getStatusCode().value());
+            assertEquals(2,((Map<?,?>)saved.getBody()).get("addedParticipants"));
+            assertEquals(1,((Map<?,?>)saved.getBody()).get("skippedParticipants"));
+            assertEquals(List.of("Alya", "Bima"), contacts.stream().map(Database::getFirstName).toList());
+            contacts.clear(); addresses.clear(); links.clear();
         }
         for(var batch:List.of(file(alya,alya,unnamed),file(alya,bima))){
             Map<?,?> body=(Map<?,?>)controller.validateEventParticipantsImport(1L,batch,"request",null,"test").getBody();
@@ -347,8 +358,96 @@ class EventImportIncompleteTest {
         }
         oldContact("Alya","Demo","shared@example.invalid","081200001111");
         var existingAndNew=file(bima,unnamed);
-        assertEquals(400,controller.importEventParticipants(1L,existingAndNew,"request",null,"test").getStatusCode().value());
-        verify(databases,never()).save(any());verify(participants,never()).save(any());verify(emails,never()).save(any());verify(companies,never()).save(any());
+        var saved = (Map<?,?>)controller.importEventParticipants(1L,existingAndNew,"request",null,"test").getBody();
+        assertEquals(1,saved.get("addedParticipants"));
+        assertEquals(1,saved.get("skippedParticipants"));
+        assertEquals("Bima",links.get(0).getDatabase().getFirstName());
+        verify(companies,never()).save(any());
+    }
+
+    @Test void partialImportOnlyWritesEligibleRowsAndReportsEverySkippedExcelRow() throws Exception {
+        var known = oldContact("Existing", "Profile", "kept@example.org", "081288880001");
+        var data = workbook(new String[]{"First Name","Last Name","Personal Email Address","Mobile Phone","Company Name","Job Title"},
+                new String[]{"Existing","Profile","kept@example.org","(+62) 6281288880001","","Developer"},
+                new String[]{"New","Person","new@gmail.com","(+62) 6281111111111","",""},
+                new String[]{"Other","Person","other@example.org","081288880001","Should never be created",""},
+                new String[]{"No","Channel","bad@","123","",""},
+                new String[]{"New","Person","NEW@gmail.com","","","Must not overwrite"},
+                new String[]{"One","Owner","shared@example.org","","",""},
+                new String[]{"Two","Owners","SHARED@example.org","","",""},
+                new String[]{"Only","Phone","broken@","081288880002","",""});
+        var preview = (Map<?,?>)controller.validateEventParticipantsImport(1L,data,"request","company","test").getBody();
+        var summary = (Map<?,?>)preview.get("summary");
+        assertEquals(3,summary.get("validCount"));
+        assertEquals(4,summary.get("errorCount"));
+        assertEquals(2,summary.get("conflictCount"));
+        assertEquals(1,summary.get("duplicateCount"));
+        var rows = (List<?>)preview.get("rows");
+        assertEquals(true,((Map<?,?>)rows.get(0)).get("ignoredInvalidValues"));
+        assertEquals("",((Map<?,?>)rows.get(1)).get("mobilePhone"));
+        assertTrue(((Map<?,?>)rows.get(1)).get("missingFields").toString().contains("Mobile Phone"));
+        assertNull(known.getJobTitle());
+        verify(databases,never()).save(any());
+        verify(participants,never()).save(any());
+        var reply = controller.importEventParticipants(1L,data,"request","company","test",(String)preview.get("previewKey"));
+        assertEquals(200,reply.getStatusCode().value());
+        var saved = (Map<?,?>)reply.getBody();
+        assertEquals(3, saved.get("addedParticipants"));
+        assertEquals(5, saved.get("skippedParticipants"));
+        var skipped = (List<?>) saved.get("skippedRows");
+        assertEquals(List.of(4,5,6,7,8),skipped.stream().map(item -> ((Map<?,?>)item).get("rowNumber")).toList());
+        for (var item : skipped) {
+            var report = (Map<?,?>)item;
+            var expected = (Map<?,?>) rows.get((Integer)report.get("rowNumber") - 2);
+            assertEquals(expected.get("issues"),report.get("issues"));
+            assertFalse(((List<?>)report.get("issues")).isEmpty());
+        }
+        assertEquals(3,contacts.size());
+        assertEquals(3,links.size());
+        assertEquals("081288880001",known.getMobilePhone());
+        assertEquals("Developer",known.getJobTitle());
+        assertNull(contacts.get(1).getMobilePhone());
+        assertNull(contacts.get(1).getJobTitle());
+        assertTrue((Boolean) ReflectionTestUtils.invokeMethod(new DatabaseController(),"isIncomplete",contacts.get(1)));
+        assertEquals("081288880002",contacts.get(2).getMobilePhone());
+        assertEquals(2, addresses.size());
+        assertTrue(links.stream().allMatch(p -> "[Origin: Request]".equals(p.getNotes())));
+        verify(companies,never()).save(any());
+        verify(groups,never()).save(any());
+    }
+
+    @Test void changedOwnershipOrWrongPreviewCannotSilentlyAddOrUpdateAnyContact() throws Exception {
+        var data=file(new String[]{"Unrelated","Person","first@example.org","",""},
+                      new String[]{"Dana","Demo","dana@example.org","081299990001",""});
+        var preview=(Map<?,?>)controller.validateEventParticipantsImport(1L,data,"request","company","test").getBody();
+        String key=(String)preview.get("previewKey");
+        assertEquals(64,key.length());
+        assertEquals(409,controller.importEventParticipants(2L,data,"request","company","test",key).getStatusCode().value());
+        assertEquals(409,controller.importEventParticipants(1L,data,"pre_event","company","test",key).getStatusCode().value());
+        var different=file(new String[]{"Unrelated","Person","first@example.org","",""},
+                           new String[]{"Dana","Demo","dana@example.org","081299990002",""});
+        assertEquals(409,controller.importEventParticipants(1L,different,"request","company","test",key).getStatusCode().value());
+        oldContact("Another","Owner","other@example.org","081299990001");
+        assertEquals(409,controller.importEventParticipants(1L,data,"request","company","test",key).getStatusCode().value());
+        assertTrue(links.isEmpty());
+        verify(databases,never()).save(any());
+        verify(emails,never()).save(any());
+        verify(participants,never()).save(any());
+    }
+
+    @Test void malformedFirstOccurrenceDoesNotReservePersonAndHiddenPhoneConflictStillWins() throws Exception {
+        oldContact("Another","Person","owner@example.org","081288880001");
+        var batch = workbook(new String[]{"First Name","Personal Email Address","Mobile Phone","Job Title"},
+                new String[]{"Bima","bima@example.org","","x".repeat(256)},
+                new String[]{"Bima","bima@example.org","","Analyst"},
+                new String[]{"Citra","citra@example.org","invalid, +6281288880001","Sales"});
+        var preview=(Map<?,?>)controller.validateEventParticipantsImport(1L,batch,"request","company","test").getBody();
+        var rows=(List<?>)preview.get("rows");
+        assertEquals(List.of("error","valid","error"),rows.stream().map(r -> ((Map<?,?>)r).get("status")).toList());
+        assertTrue(((Map<?,?>)rows.get(2)).get("issues").toString().contains("nama berbeda"));
+        var result=(Map<?,?>)controller.importEventParticipants(1L,batch,"request","company","test",(String) preview.get("previewKey")).getBody();
+        assertEquals(1,result.get("addedParticipants"));
+        assertEquals("Analyst",links.get(0).getDatabase().getJobTitle());
     }
 
     private Map<?,?> previewRow(MockMultipartFile file){

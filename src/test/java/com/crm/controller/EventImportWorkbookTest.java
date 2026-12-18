@@ -57,7 +57,7 @@ class EventImportWorkbookTest {
         return controller;
     }
 
-    @Test void reimportUpdatesPopulatedFieldsWithoutDuplicatingParticipants() throws Exception {
+    @Test void alreadyRegisteredRowsAreReportedAndDoNotOverwriteProfiles() throws Exception {
         var controller = controller();
         var eventId = entities.persist(Event.builder().name("Repeat request")
                 .syncDestination(DatabaseDestination.COMPANY).build()).getId();
@@ -95,10 +95,10 @@ class EventImportWorkbookTest {
             entities.flush();
             entities.clear();
             assertThat(participants.count()).isEqualTo(2);
-            String title = run == 1 ? "Analyst" : "Lead";
+            assertThat(((Map<?, ?>) saved.getBody()).get("skippedParticipants")).isEqualTo(run == 1 ? 0 : 2);
             assertThat(contacts.findAll()).hasSize(2).allSatisfy(contact -> {
                 assertThat(contact.getDatabaseDestination()).isEqualTo(DatabaseDestination.COMPANY);
-                assertThat(contact.getJobTitle()).isEqualTo(title);
+                assertThat(contact.getJobTitle()).isEqualTo("Analyst");
             });
         }
     }

@@ -225,7 +225,7 @@ class EventImportDestinationTest {
             var file = simpleFile(new String[]{first, "", first.toLowerCase() + "@campus.ac.id", "", ""});
             Map<?, ?> preview = previewRow(firstEventId, file, destination);
             assertEquals("valid", preview.get("status")); assertEquals(List.of(), preview.get("issues"));
-            assertEquals(List.of("Nomor HP/WhatsApp belum diisi; peserta belum bisa ditelepon."), preview.get("warnings"));
+            assertTrue(preview.get("warnings").toString().contains("Nomor HP belum diisi"));
             assertEquals(200, controller.importEventParticipants(firstEventId, file, "request", destination, "test").getStatusCode().value());
             Database contact = contacts.stream().filter(row -> first.equals(row.getFirstName())).findFirst().orElseThrow();
             assertNull(contact.getMobilePhone()); assertNull(contact.getCompany());
@@ -252,17 +252,21 @@ class EventImportDestinationTest {
         assertEquals("[Origin: Request]", attendance.get(0).getNotes());
     }
 
-    @Test void bothMissingInvalidFilledContactAndAmbiguousIdentityStayBlockedBeforeWrites() throws Exception {
+    @Test void noUsableContactAndAmbiguousIdentityStayBlockedBeforeWrites() throws Exception {
         for (String destination : List.of("company", "participant")) {
             typeEvent(1L, DatabaseDestination.fromValue(destination));
             for (String phone : List.of("", "123", "+", "call 081234567890", "000000")) {
-                String email = phone.isEmpty() ? "" : "alex@campus.ac.id";
+                String email = phone.isEmpty() ? "" : "broken@";
                 var file = simpleFile(new String[]{"Alex", "", email, phone, ""});
                 assertEquals("error", previewRow(file, destination).get("status"));
                 assertEquals(400, controller.importEventParticipants(1L, file, "request", destination, "test").getStatusCode().value());
             }
-            var invalidEmail = simpleFile(new String[]{"Alex", "", "broken@", "081234567890", ""});
-            assertEquals(400, controller.importEventParticipants(1L, invalidEmail, "request", destination, "test").getStatusCode().value());
+            var badEmail = simpleFile(new String[]{"Alex", "", "broken@", "081234567890", ""});
+            assertEquals("valid", previewRow(badEmail, destination).get("status"));
+            assertEquals("", previewRow(badEmail, destination).get("companyEmail"));
+            var badPhone = simpleFile(new String[]{"Alex", "", "alex@campus.ac.id", "call 081234567890", ""});
+            assertEquals("valid", previewRow(badPhone, destination).get("status"));
+            assertEquals("", previewRow(badPhone, destination).get("mobilePhone"));
         }
         Database first = Database.builder().id(1L).firstName("Alex").mobilePhone("081234567890").isActive(true).build();
         Database other = Database.builder().id(2L).firstName("Alex").normalizedPhone("+6281234567890").isActive(true).build();
@@ -362,7 +366,7 @@ class EventImportDestinationTest {
         assertNoImportWrites();
     }
 
-    @Test void sameNameAndOrganizationWithDisjointPhonesInOneWorkbookIsHeldBeforeAnyWrites() throws Exception {
+    @Test void sameNameOrganizationAndDisjointPhonesHoldOnlyThoseRowsInEitherOrder() throws Exception {
         String[] first = {"Alex", "Example", "", "081200001111", "Example Org"};
         String[] second = {" alex ", "EXAMPLE", "", "081300002222", "Example Org"};
         for (String destination : List.of("company", "participant")) {
@@ -372,10 +376,20 @@ class EventImportDestinationTest {
                         reversed ? second : first, reversed ? first : second);
                 var response = controller.validateEventParticipantsImport(1L, batch, "request", destination, "test");
                 assertEquals(2, ((Map<?, ?>) ((Map<?, ?>) response.getBody()).get("summary")).get("errorCount"));
-                assertHeld(batch, destination, "nomor HP berbeda");
+                var saved = controller.importEventParticipants(1L, batch, "request", destination, "test");
+                assertEquals(200, saved.getStatusCode().value());
+                var result = (Map<?, ?>) saved.getBody();
+                assertEquals(1, result.get("addedParticipants"));
+                assertEquals(2, result.get("skippedParticipants"));
+                assertTrue(result.get("skippedRows").toString().contains("nomor HP berbeda"));
+                assertEquals(1, contacts.size());
+                assertEquals(1, attendance.size());
+                assertEquals("Unrelated", contacts.get(0).getFirstName());
+                assertEquals(DatabaseDestination.fromValue(destination), contacts.get(0).getDatabaseDestination());
+                contacts.clear(); attendance.clear();
             }
         }
-        assertNoImportWrites(); assertTrue(contacts.isEmpty()); assertTrue(attendance.isEmpty());
+        verify(emails, never()).save(any()); verify(groups, never()).save(any());
     }
 
     @Test void sameNormalizedPhoneWithDifferentNamesIsHeldForStoredAndInFileIdentities() throws Exception {

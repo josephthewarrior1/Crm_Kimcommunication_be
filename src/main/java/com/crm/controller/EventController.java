@@ -35,6 +35,9 @@ import com.crm.service.AuditLogService;
 import com.crm.service.AuditLogService.SyncSource;
 import com.crm.service.SecurityHelper;
 import com.crm.service.EventColumnService;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.FlushModeType;
+import jakarta.persistence.PersistenceContext;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
@@ -80,6 +83,9 @@ public class EventController {
 
     @Autowired
     private ExcelContactReader excelContacts;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     @Autowired
     private DatabaseEmailRepository databaseEmailRepository;
@@ -610,43 +616,32 @@ public class EventController {
         if (file == null || file.isEmpty()) return ResponseEntity.badRequest().body(Map.of("message", "Uploaded file is empty"));
         try {
             EventImportBatch batch = readEventImportDrafts(file, importParticipants(id), new ImportContacts(), event.getSyncDestination());
-            List<ImportValidationRowDraft> drafts = batch.rows();
-            Map<String, List<EventImportEmailOwnerInfo>> owners = new LinkedHashMap<>();
-            for (ImportValidationRowDraft draft : drafts) registerImportDraftEmails(owners, draft, destination);
-            Map<Integer, List<String>> conflicts = buildEventImportConflictMessages(owners);
             List<Map<String, Object>> rows = new ArrayList<>();
-            int valid = 0, duplicate = 0, errors = 0;
-            for (ImportValidationRowDraft draft : drafts) {
-                List<String> issues = new ArrayList<>(draft.issues());
-                List<String> fileConflicts = conflicts.getOrDefault(draft.rowNumber(), List.of());
-                issues.addAll(fileConflicts);
-                Integer repeatedRow = batch.repeats().get(draft.rowNumber());
-                String status = !draft.issues().isEmpty() ? "error" : !fileConflicts.isEmpty() ? "conflict"
-                        : draft.existingEventParticipant() || repeatedRow != null ? "duplicate" : "valid";
-                if (status.equals("duplicate")) {
-                    duplicate++;
-                    issues.add(draft.existingEventParticipant() ? "Already registered in this event"
-                            : "Peserta sama dengan baris " + repeatedRow + " di file ini.");
-                }
-                else if (status.equals("valid")) valid++;
-                else errors++;
+            for (ImportDecision decision : batch.rows()) {
+                ImportValidationRowDraft draft = decision.draft();
                 Map<String, Object> row = new LinkedHashMap<>();
-                row.put("rowNumber", draft.rowNumber()); row.put("status", status);
+                row.put("rowNumber", draft.rowNumber()); row.put("status", decision.status());
                 row.put("firstName", draft.firstName()); row.put("lastName", draft.lastName());
-                row.put("companyName", draft.companyName()); row.put("mobilePhone", draft.mobilePhone());
+                row.put("companyName", draft.companyName()); row.put("mobilePhone", decision.mobilePhone());
                 row.put("companyEmail", draft.companyEmail()); row.put("personalEmail", draft.personalEmail());
                 row.put("salutation", draft.salutation()); row.put("position", draft.position()); row.put("jobTitle", draft.jobTitle());
                 row.put("existingDatabaseId", draft.existingDatabaseId()); row.put("existingParticipantId", draft.existingParticipantId());
-                row.put("issues", issues); row.put("missingFields", draft.missingFields());
-                row.put("warnings", draft.warnings()); rows.add(row);
+                row.put("issues", decision.issues()); row.put("missingFields", draft.missingFields());
+                row.put("warnings", draft.warnings()); row.put("ignoredInvalidValues", draft.ignoredInvalidValues());
+                rows.add(row);
             }
             return ResponseEntity.ok(Map.of("eventId", id, "eventName", safe(event.getName()), "destination", destination,
                     "tab", safe(tab), "fileName", safe(file.getOriginalFilename()), "rows", rows,
-                    "summary", Map.of("validCount", valid, "duplicateCount", duplicate, "errorCount", errors,
-                            "blankCount", batch.blankCount(), "conflictCount", conflicts.size(), "totalRows", rows.size())));
+                    "previewKey", batch.previewKey(file, id, destination, tab), "summary", batch.summary()));
         } catch (Exception failure) {
             return ResponseEntity.badRequest().body(Map.of("message", "Failed to validate import file: " + failure.getMessage()));
         }
+    }
+
+    // The HTTP endpoint also accepts the key from the preview. Direct controller callers
+    // still go through the exact same classification and permission checks.
+    ResponseEntity<?> importEventParticipants(Long id, MultipartFile file, String tab, String destination, String authHeader) {
+        return importEventParticipants(id, file, tab, destination, authHeader, null);
     }
 
     @PostMapping("/{id}/participants/import")
@@ -656,7 +651,8 @@ public class EventController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(required = false) String tab,
             @RequestParam(value = "destination", required = false) String destination,
-            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestParam(value = "previewKey", required = false) String previewKey) {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
             return ResponseEntity.status(401).body(Map.of("message", "Unauthorized"));
@@ -672,50 +668,65 @@ public class EventController {
         ResponseEntity<?> destinationError = eventImportDestinationError(event, destination);
         if (destinationError != null) return destinationError;
         destination = event.getSyncDestination().value();
-        boolean participantImport = "participant".equals(destination);
         if (file == null || file.isEmpty()) return ResponseEntity.badRequest().body(Map.of("message", "Uploaded file is empty"));
 
         Map<Long, Long> existingParticipants = importParticipants(id);
         ImportContacts contacts = new ImportContacts();
-        List<ImportValidationRowDraft> drafts;
-
+        EventImportBatch batch;
         try {
-            drafts = readEventImportDrafts(file, existingParticipants, contacts, event.getSyncDestination()).rows();
+            batch = readEventImportDrafts(file, existingParticipants, contacts, event.getSyncDestination());
+            if (previewKey != null && !previewKey.equals(batch.previewKey(file, id, destination, tab))) {
+                return ResponseEntity.status(409).body(Map.of("message",
+                        "Hasil pemeriksaan berubah. Belum ada peserta yang ditambahkan. Pilih Ganti file lalu preview ulang."));
+            }
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of(
-                    "message", "Failed to parse import file: " + e.getMessage()
-            ));
+            return ResponseEntity.badRequest().body(Map.of("message", "File Excel tidak bisa dibaca. Periksa format file lalu coba lagi."));
         }
 
-        Map<String, List<EventImportEmailOwnerInfo>> emailOwnersInFile = new LinkedHashMap<>();
-        for (ImportValidationRowDraft draft : drafts) {
-            registerImportDraftEmails(emailOwnersInFile, draft, destination);
+        // Hibernate's AUTO mode rechecks every entity saved so far on each lookup.
+        // The event is locked, new IDs use IDENTITY and links/contacts are indexed in
+        // this request. Defer dirty checking of updates until this transaction commits.
+        FlushModeType before = entityManager == null ? null : entityManager.getFlushMode();
+        try {
+            if (before != null) entityManager.setFlushMode(FlushModeType.COMMIT);
+            return writeEventParticipants(event, currentUser, tab, batch, contacts, existingParticipants);
+        } finally {
+            if (before != null) entityManager.setFlushMode(before);
         }
-        Map<Integer, List<String>> conflictsByRow = buildEventImportConflictMessages(emailOwnersInFile);
-        long invalidCount = drafts.stream()
-                .filter(draft -> !draft.issues().isEmpty() || !conflictsByRow.getOrDefault(draft.rowNumber(), List.of()).isEmpty())
-                .count();
-        if (invalidCount > 0) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "message", "Import ditolak: " + invalidCount + " baris data masih bermasalah. Silakan preview dan perbaiki file Excel."
-            ));
-        }
+    }
 
+    private ResponseEntity<?> writeEventParticipants(Event event, AppUser currentUser, String tab,
+            EventImportBatch batch, ImportContacts contacts, Map<Long, Long> existingParticipants) {
+        Long id = event.getId();
+        String destination = event.getSyncDestination().value();
+        boolean participantImport = event.getSyncDestination() == DatabaseDestination.PARTICIPANT;
+        List<Map<String, Object>> skippedRows = new ArrayList<>();
         int createdContacts = 0;
         int updatedContacts = 0;
         int addedParticipants = 0;
-        int skippedParticipants = 0;
 
-        for (ImportValidationRowDraft draft : drafts) {
+        for (ImportDecision decision : batch.rows()) {
+            ImportValidationRowDraft draft = decision.draft();
+            if (!decision.eligible()) {
+                skippedRows.add(decision.skipReport());
+                continue;
+            }
             Database database = draft.existingDatabaseId() != null
                     ? databaseRepository.findById(draft.existingDatabaseId()).orElseThrow(() -> new IllegalStateException("Kontak berubah; preview ulang sebelum import"))
-                    : findEventImportDatabase(contacts, draft.firstName(), draft.lastName(), draft.companyName(), draft.mobilePhone(), draft.companyEmail(), draft.personalEmail(), participantImport);
+                    : findEventImportDatabase(contacts, draft.firstName(), draft.lastName(), draft.companyName(), decision.mobilePhone(), draft.companyEmail(), draft.personalEmail(), participantImport);
             if (database != null && !DatabaseDestination.isExact(database.getDatabaseDestination(), event.getSyncDestination())) {
                 throw new IllegalStateException("Jenis data kontak berubah; preview ulang sebelum import.");
             }
+            // Never update a contact, company or group for a row we will skip.
+            if (database != null && (existingParticipants.containsKey(database.getId())
+                    || eventParticipantRepository.findByEventIdAndDatabaseId(id, database.getId()).isPresent())) {
+                skippedRows.add(Map.of("rowNumber", draft.rowNumber(), "status", "duplicate",
+                        "issues", List.of("Peserta sudah terdaftar di event ini.")));
+                continue;
+            }
             boolean isNewContact = database == null;
-            String mobilePhone = draft.mobilePhone().isBlank() ? ""
-                    : mergeEventImportPhones(database != null ? database.getMobilePhone() : "", draft.mobilePhone());
+            String mobilePhone = decision.mobilePhone().isBlank() ? ""
+                    : mergeEventImportPhones(database != null ? database.getMobilePhone() : "", decision.mobilePhone());
 
             if (participantImport) {
                 if (database == null) {
@@ -802,11 +813,6 @@ public class EventController {
             for (String email : eventImportEmails(draft.personalEmail())) saveImportEmail(database, email, "personal", false);
             }
             contacts.include(database);
-            if (existingParticipants.containsKey(database.getId())
-                    || (!isNewContact && eventParticipantRepository.findByEventIdAndDatabaseId(id, database.getId()).isPresent())) {
-                skippedParticipants++;
-                continue;
-            }
 
             EventParticipant participant = EventParticipant.builder()
                     .event(event)
@@ -828,14 +834,16 @@ public class EventController {
         }
 
         String eventName = event.getName() == null ? "Tanpa Nama Event" : event.getName();
-        auditLogService.recordUserAction(
-                currentUser,
-                "EVENT_PARTICIPANT",
-                "IMPORT_EXCEL",
-                event.getId(),
-                eventName,
-                "Import Excel menambahkan " + addedParticipants + " peserta ke event '" + eventName + "'"
-        );
+        if (addedParticipants == 0 && (batch.rows().isEmpty() || batch.errorCount() > 0)) {
+            return ResponseEntity.badRequest().body(Map.of("message",
+                    "Tidak ada peserta yang bisa ditambahkan. Periksa alasan pada setiap baris.",
+                    "skippedRows", skippedRows, "addedParticipants", 0, "skippedParticipants", skippedRows.size()));
+        }
+        if (addedParticipants > 0) {
+            auditLogService.recordUserAction(currentUser, "EVENT_PARTICIPANT", "IMPORT_EXCEL", event.getId(), eventName,
+                    "Import Excel menambahkan " + addedParticipants + " peserta ke event '" + eventName
+                            + "'. " + skippedRows.size() + " baris dilewati.");
+        }
 
         return ResponseEntity.ok(Map.of(
                 "destination", destination,
@@ -843,10 +851,11 @@ public class EventController {
                 "eventId", id,
                 "eventName", eventName,
                 "addedParticipants", addedParticipants,
-                "skippedParticipants", skippedParticipants,
+                "skippedParticipants", skippedRows.size(),
+                "skippedRows", skippedRows,
                 "createdContacts", createdContacts,
                 "updatedContacts", updatedContacts,
-                "totalRows", drafts.size()
+                "totalRows", batch.rows().size()
         ));
     }
 
@@ -2212,16 +2221,50 @@ public class EventController {
     }
 
     // Read only the identifying cells before hydrating contacts. Keep the header aliases
-    // in one place so a column reorder cannot change which duplicates we find.
-    private record ContactCells(String first, String last, String mobile, String companyEmail, String personalEmail) {}
+    private record ContactCells(String first, String last, String mobile, String companyEmail,
+                                String personalEmail, List<String> warnings, boolean hasInput) {}
+
+    // Only usable values become match keys. In particular, never extract digits from
+    // arbitrary text and link them to a person before we know the number is valid.
+    private String usablePhones(String input, String label, List<String> warnings) {
+        if (input.isBlank()) return "";
+        List<String> numbers = ContactPhone.tokens(input);
+        List<String> valid = numbers.stream().filter(ContactPhone::isUsable).toList();
+        if (valid.size() != numbers.size()) {
+            warnings.add(label + " yang salah format diabaikan.");
+        }
+        return ContactPhone.clean(String.join(", ", valid));
+    }
+
+    private String usableEmails(String input, String label, List<String> warnings) {
+        if (input.isBlank()) return "";
+        // A malformed address containing a space must not turn into a guessed address.
+        Set<String> valid = new LinkedHashSet<>();
+        boolean invalid = false;
+        for (String part : input.split("[,;/\\r\\n]+")) {
+            List<String> tokens = eventImportEmails(part);
+            if (tokens.stream().anyMatch(value -> !EVENT_IMPORT_EMAIL.matcher(value).matches()
+                    || value.length() > 255 || value.substring(value.indexOf('@') + 1).length() > 100)) {
+                invalid = true;
+            } else {
+                valid.addAll(tokens);
+            }
+        }
+        if (invalid || valid.isEmpty()) warnings.add(label + " tidak valid diabaikan.");
+        return String.join(", ", valid);
+    }
 
     private ContactCells contactCells(Row row, Map<String, Integer> headerMap, boolean hasImportHeader) {
+        List<String> warnings = new ArrayList<>();
+        String mobile = eventPhoneCell(normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 12, "mobile phone", "phone", "no hp", "whatsapp")));
+        String company = importEmailCell(getImportCell(row, headerMap, hasImportHeader, 13, "company email address", "company email", "email", "email peserta"));
+        String personal = importEmailCell(getImportCell(row, headerMap, hasImportHeader, 14, "personal email address", "personal email"));
         return new ContactCells(
                 normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 5, "first name", "firts name", "firstname", "first_name", "nama depan", "name", "nama")),
                 normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 6, "last name", "lastname", "last_name", "nama belakang")),
-                eventPhoneCell(normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 12, "mobile phone", "phone", "no hp", "whatsapp"))),
-                importEmailCell(getImportCell(row, headerMap, hasImportHeader, 13, "company email address", "company email", "email", "email peserta")),
-                importEmailCell(getImportCell(row, headerMap, hasImportHeader, 14, "personal email address", "personal email")));
+                usablePhones(mobile, "Nomor HP", warnings),
+                usableEmails(company, "Email", warnings), usableEmails(personal, "Email pribadi", warnings),
+                warnings, !mobile.isBlank() || !company.isBlank() || !personal.isBlank());
     }
 
     private String importEmailCell(String value) {
@@ -2287,7 +2330,7 @@ public class EventController {
             if (row == null) continue;
             ContactCells cells = contactCells(row, headerMap, header);
             emails.addAll(eventImportEmails(cells.companyEmail(), cells.personalEmail()));
-            var numbers = normalizedEventImportPhones(cleanImportPhone(cells.mobile()));
+            var numbers = normalizedEventImportPhones(cells.mobile());
             phones.addAll(numbers);
             if (!numbers.isEmpty()) names.add(normalizedEventImportName(cells.first(), cells.last()));
         }
@@ -2340,8 +2383,8 @@ public class EventController {
                 String brandName = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 2, "nama brand", "brand name", "brand"));
                 String companyName = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 3, "company name", "companyname", "company", "perusahaan"));
                 if (!participantImport) companyName = cleanCompanyName(companyName);
-                String rawMobilePhone = cells.mobile();
-                String mobilePhone = cleanImportPhone(rawMobilePhone);
+                List<String> warnings = cells.warnings();
+                String mobilePhone = cells.mobile();
                 String companyEmail = cells.companyEmail();
                 String personalEmail = cells.personalEmail();
                 String salutation = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 4, "salutation"));
@@ -2350,8 +2393,8 @@ public class EventController {
                 String jobTitle = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 9, "jobtitle", "job title", "jabatan"));
                 String address = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 10, "address", "company address", "alamat"));
                 String rawOfficePhone = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 11, "office phone", "company phone", "telepon kantor"));
-                if (!participantImport) rawOfficePhone = eventPhoneCell(rawOfficePhone);
-                String officePhone = participantImport ? rawOfficePhone : cleanImportPhone(rawOfficePhone);
+                String officePhone = participantImport ? rawOfficePhone
+                        : usablePhones(eventPhoneCell(rawOfficePhone), "Nomor telepon kantor", warnings);
                 String industry = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 15, "industry", "industri"));
                 String sizeRevenue = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 16, "company size (revenue)"));
                 String sizeEmployee = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 17, "company size (employee)"));
@@ -2367,40 +2410,35 @@ public class EventController {
                     if (!institution.isBlank()) companyName = institution;
                 }
 
-                if (firstName.isBlank() && lastName.isBlank() && companyName.isBlank() && rawMobilePhone.isBlank() && companyEmail.isBlank() && personalEmail.isBlank()) {
+                if (firstName.isBlank() && lastName.isBlank() && companyName.isBlank() && !cells.hasInput()) {
                     blankCount++;
                     continue;
                 }
 
-                List<String> missingFields = participantImport ? new ArrayList<>() : getEventImportMissingMandatoryFields(
-                        groupName, brandName, companyName, salutation, firstName, lastName,
-                        position, jobTitle, address, officePhone, mobilePhone, companyEmail, industry, city, website);
-                if (participantImport && firstName.isBlank() && lastName.isBlank()) missingFields.add("Nama Peserta");
-
                 List<String> issues = new ArrayList<>();
                 List<String> emails = eventImportEmails(companyEmail, personalEmail);
-                if (emails.isEmpty() && rawMobilePhone.isBlank()) issues.add("Isi minimal satu kontak: email atau nomor HP/WhatsApp.");
-                if (emails.stream().anyMatch(email -> !EVENT_IMPORT_EMAIL.matcher(email).matches())) issues.add("Format email tidak valid");
-                if (!rawMobilePhone.isBlank() && !isUsableEventImportPhone(rawMobilePhone)) issues.add("Mobile Phone tidak valid; isi nomor yang benar atau kosongkan jika ada email.");
-                if (!participantImport && !rawOfficePhone.isBlank() && !isUsableEventImportPhone(rawOfficePhone)) issues.add("Office Phone tidak valid.");
-                if (officePhone.length() > 50) issues.add("Office Phone maksimal 50 karakter setelah format nomor dirapikan.");
-                if (participantImport && !Set.of("", "pelajar", "mahasiswa", "umum").contains(category)) issues.add("Kategori Peserta tidak valid");
-                if (participantImport) {
-                    for (String value : List.of(groupName, brandName, branchName, salutation, specialityDivision, jobTitle)) {
-                        if (value.codePointCount(0, value.length()) > 255) issues.add("Nama group, brand, cabang, dan data profesi maksimal 255 karakter.");
-                    }
-                    for (String value : List.of(industry, sizeRevenue, sizeEmployee)) {
-                        if (value.codePointCount(0, value.length()) > 100) issues.add("Industry dan ukuran perusahaan maksimal 100 karakter.");
-                    }
-                    if (postalCode.codePointCount(0, postalCode.length()) > 20) issues.add("Postal Code maksimal 20 karakter.");
+                if (emails.isEmpty() && mobilePhone.isBlank()) {
+                    issues.add("Isi minimal satu kontak yang valid, email atau nomor HP/WhatsApp.");
                 }
-                if (firstName.length() > 255 || lastName.length() > 255 || companyName.length() > 255) issues.add("Nama dan perusahaan maksimal 255 karakter");
-                List<String> warnings = mobilePhone.isBlank() ? List.of("Nomor HP/WhatsApp belum diisi; peserta belum bisa ditelepon.") : List.of();
+                if (officePhone.length() > 50) {
+                    warnings.add("Nomor telepon kantor melebihi 50 karakter dan diabaikan.");
+                    officePhone = "";
+                }
+                if (participantImport && !Set.of("", "pelajar", "mahasiswa", "umum").contains(category)) issues.add("Kategori Peserta tidak valid");
+                if (firstName.length() > 255 || lastName.length() > 255 || companyName.length() > 255) issues.add("Nama dan perusahaan maksimal 255 karakter.");
+                if (groupName.length() > 255 || brandName.length() > 255 || jobTitle.length() > 255
+                        || (participantImport && branchName.length() > 255)) {
+                    issues.add("Nama grup, merek, cabang, dan jabatan maksimal 255 karakter.");
+                }
+                if (salutation.length() > 50 || specialityDivision.length() > 100) issues.add("Sapaan maksimal 50 karakter dan divisi maksimal 100 karakter.");
+                if (industry.length() > 100 || sizeRevenue.length() > 100 || sizeEmployee.length() > 100
+                        || (!participantImport && city.length() > 100)) issues.add("Industri, ukuran perusahaan, dan kota maksimal 100 karakter.");
+                if (postalCode.length() > 20) issues.add("Kode pos maksimal 20 karakter.");
                 Database existingDatabase = null;
                 try {
                     existingDatabase = findEventImportDatabase(contacts, firstName, lastName, companyName, mobilePhone, companyEmail, personalEmail, participantImport);
-                    if (!rawMobilePhone.isBlank() && isUsableEventImportPhone(rawMobilePhone)) {
-                        mobilePhone = mergeEventImportPhones(existingDatabase != null ? existingDatabase.getMobilePhone() : "", rawMobilePhone);
+                    if (!mobilePhone.isBlank()) {
+                        mobilePhone = mergeEventImportPhones(existingDatabase != null ? existingDatabase.getMobilePhone() : "", mobilePhone);
                     }
                     if (existingDatabase != null && Boolean.FALSE.equals(existingDatabase.getIsActive())) issues.add("Kontak nonaktif; tinjau profil sebelum import");
                     if (!participantImport && existingDatabase != null && existingDatabase.getCompany() != null && !companyName.isBlank()
@@ -2410,6 +2448,19 @@ public class EventController {
                     }
                 } catch (IllegalArgumentException conflict) { issues.add(conflict.getMessage()); }
                 Long participantId = existingDatabase == null ? null : existingParticipants.get(existingDatabase.getId());
+                String effectiveMobile = mobilePhone.isBlank() && existingDatabase != null ? safe(existingDatabase.getMobilePhone()) : mobilePhone;
+                boolean ignoredInvalidValues = !warnings.isEmpty();
+                if (mobilePhone.isBlank() && !emails.isEmpty()) {
+                    if (!effectiveMobile.isBlank()) {
+                        warnings.add("Nomor HP di profil lama tetap dipakai.");
+                    } else {
+                        warnings.add("Nomor HP belum diisi. Peserta belum bisa dihubungi lewat telepon atau WhatsApp.");
+                    }
+                }
+                List<String> missingFields = participantImport ? new ArrayList<>() : getEventImportMissingMandatoryFields(
+                        groupName, brandName, companyName, salutation, firstName, lastName, position, jobTitle, address,
+                        officePhone, effectiveMobile, companyEmail, industry, city, website);
+                if (participantImport && firstName.isBlank() && lastName.isBlank()) missingFields.add("Nama Peserta");
 
                 drafts.add(new ImportValidationRowDraft(
                         rowIndex + 1,
@@ -2442,6 +2493,7 @@ public class EventController {
                         participantId != null,
                         category,
                         missingFields,
+                        ignoredInvalidValues,
                         warnings
                 ));
             }
@@ -2451,7 +2503,7 @@ public class EventController {
         ImportIndex<Integer> rows = new ImportIndex<>();
         for (int i = 0; i < drafts.size(); i++) rows.add(keys.get(i), drafts.get(i).existingDatabaseId(), i);
 
-        Map<Integer, Integer> repeats = new LinkedHashMap<>();
+        Map<Integer, List<Integer>> repeatedCandidates = new LinkedHashMap<>();
         for (int first = 0; first < drafts.size(); first++) {
             ImportValidationRowDraft left = drafts.get(first);
             ImportKeys leftKeys = keys.get(first);
@@ -2497,18 +2549,118 @@ public class EventController {
                     right.issues().add(problem + " Periksa baris " + left.rowNumber() + ".");
                 } else if (sameExisting || ((sharedPhone || sharedEmail)
                         && (leftName.isBlank() || rightName.isBlank() || leftName.equals(rightName)))) {
-                    int source = repeats.getOrDefault(left.rowNumber(), left.rowNumber());
-                    Integer previous = repeats.putIfAbsent(right.rowNumber(), source);
-                    if (previous != null && previous != source) {
-                        right.issues().add("Identitas peserta cocok dengan beberapa profil di file ini; rapikan duplikat sebelum import.");
-                    }
+                    repeatedCandidates.computeIfAbsent(right.rowNumber(), ignored -> new ArrayList<>()).add(left.rowNumber());
                 }
             }
         }
-        return new EventImportBatch(drafts, blankCount, repeats);
+        // Decide once, after looking at the entire file. A rejected row must not
+        // reserve an identifier and make a later usable row look like a duplicate.
+        Map<String, List<EventImportEmailOwnerInfo>> owners = new LinkedHashMap<>();
+        for (var draft : drafts) registerImportDraftEmails(owners, draft, destination.value());
+        Map<Integer, List<String>> conflicts = buildEventImportConflictMessages(owners);
+        List<ImportDecision> decisions = new ArrayList<>();
+        Map<Integer, Integer> positions = new LinkedHashMap<>();
+        Map<Integer, Integer> accepted = new LinkedHashMap<>();
+        for (var draft : drafts) {
+            List<String> issues = new ArrayList<>(draft.issues());
+            List<String> mailConflicts = conflicts.getOrDefault(draft.rowNumber(), List.of());
+            issues.addAll(mailConflicts);
+            String status;
+            if (!issues.isEmpty()) {
+                status = mailConflicts.isEmpty() ? "error" : "conflict";
+            } else if (draft.existingEventParticipant()) {
+                status = "duplicate";
+                issues.add("Peserta sudah terdaftar di event ini.");
+            } else {
+                Set<Integer> sources = new LinkedHashSet<>();
+                for (int previous : repeatedCandidates.getOrDefault(draft.rowNumber(), List.of())) {
+                    Integer source = accepted.get(previous);
+                    if (source != null) sources.add(source);
+                }
+                if (sources.size() > 1) {
+                    status = "error";
+                    issues.add("Identitas cocok dengan beberapa profil di Excel. Periksa baris " + sources + ".");
+                } else if (!sources.isEmpty()) {
+                    int source = sources.iterator().next();
+                    int position = positions.get(source);
+                    ImportDecision first = decisions.get(position);
+                    try {
+                        String combined = additionalNumbers(first, draft, participantImport);
+                        if (!combined.equals(first.mobilePhone())) {
+                            decisions.set(position, new ImportDecision(first.draft(), first.status(), first.issues(), combined));
+                            issues.add("Nomor HP peserta yang sama digabung ke baris " + source + ". Peserta hanya ditambahkan sekali.");
+                        } else {
+                            issues.add("Peserta sama dengan baris " + source + " di file ini.");
+                        }
+                        status = "duplicate";
+                        accepted.put(draft.rowNumber(), source);
+                    } catch (IllegalArgumentException problem) {
+                        status = "error";
+                        issues.add(problem.getMessage() + " Periksa baris " + source + ".");
+                    }
+                } else {
+                    status = "valid";
+                    positions.put(draft.rowNumber(), decisions.size());
+                    accepted.put(draft.rowNumber(), draft.rowNumber());
+                }
+            }
+            decisions.add(new ImportDecision(draft, status, issues, draft.mobilePhone()));
+        }
+        return new EventImportBatch(decisions, blankCount, conflicts.size());
     }
 
-    private record EventImportBatch(List<ImportValidationRowDraft> rows, int blankCount, Map<Integer, Integer> repeats) {}
+    // Two validated rows with the same named owner and personal email can
+    // contribute separate phone numbers. A shared office mailbox is not proof.
+    private String additionalNumbers(ImportDecision first, ImportValidationRowDraft later, boolean participant) {
+        var original = first.draft();
+        String name = normalizedEventImportName(original.firstName(), original.lastName());
+        if (later.mobilePhone().isBlank() || first.mobilePhone().isBlank() || name.isBlank()
+                || !name.equals(normalizedEventImportName(later.firstName(), later.lastName()))
+                || !Objects.equals(original.existingDatabaseId(), later.existingDatabaseId())
+                || Collections.disjoint(eventImportEmails(original.personalEmail(), participant ? original.companyEmail() : ""),
+                                        eventImportEmails(later.personalEmail(), participant ? later.companyEmail() : ""))) {
+            return first.mobilePhone();
+        }
+        return mergeEventImportPhones(first.mobilePhone(), later.mobilePhone());
+    }
+
+    private record ImportDecision(ImportValidationRowDraft draft, String status, List<String> issues, String mobilePhone) {
+        boolean eligible() { return "valid".equals(status); }
+
+        Map<String, Object> skipReport() {
+            return Map.of("rowNumber", draft.rowNumber(), "status", status, "issues", issues);
+        }
+    }
+
+    private record EventImportBatch(List<ImportDecision> rows, int blankCount, int conflictCount) {
+        int errorCount() {
+            return (int) rows.stream().filter(row -> !row.eligible() && !"duplicate".equals(row.status())).count();
+        }
+
+        Map<String, Integer> summary() {
+            int valid = (int) rows.stream().filter(ImportDecision::eligible).count();
+            int errors = errorCount();
+            return Map.of("validCount", valid, "duplicateCount", rows.size() - valid - errors, "errorCount", errors,
+                    "blankCount", blankCount, "conflictCount", conflictCount, "totalRows", rows.size());
+        }
+
+        // Re-check under the event lock. Do not silently import a previously skipped
+        // row or attach it to another contact if the database changed since preview.
+        String previewKey(MultipartFile file, Long id, String destination, String tab) throws Exception {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            try (var stream = new java.security.DigestInputStream(file.getInputStream(), digest)) {
+                stream.transferTo(java.io.OutputStream.nullOutputStream());
+            }
+            digest.update((id + "|" + destination + "|" + tab).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            for (var row : rows) {
+                var draft = row.draft();
+                String value = "\n" + draft.rowNumber() + "|" + row.status() + "|" + draft.existingDatabaseId()
+                        + "|" + draft.existingParticipantId() + "|" + row.mobilePhone();
+                digest.update(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        }
+    }
 
     private List<String> eventImportEmails(String... values) {
         return ExcelImportController.splitEmailTokens(String.join(";", values));
@@ -2607,10 +2759,6 @@ public class EventController {
             if (number.startsWith("08")) number = number.substring(1);
         }
         return "+62" + area + number;
-    }
-
-    private boolean isUsableEventImportPhone(String value) {
-        return ContactPhone.isUsable(value);
     }
 
     private Set<String> normalizedEventImportPhones(String value) {
@@ -2927,10 +3075,6 @@ public class EventController {
         };
     }
 
-    private String cleanImportPhone(String value) {
-        return ContactPhone.clean(value);
-    }
-
     private String buildImportFullName(String firstName, String lastName) {
         return (safe(firstName) + " " + safe(lastName)).trim().toLowerCase(Locale.ROOT);
     }
@@ -2953,7 +3097,7 @@ public class EventController {
         if (address.isBlank()) missing.add("Address");
         if (officePhone.isBlank()) missing.add("Office Phone");
         if (mobilePhone.isBlank()) missing.add("Mobile Phone");
-        if (companyEmail.isBlank()) missing.add("Company Email");
+        if (eventImportEmails(companyEmail).stream().noneMatch(email -> !ContactEmailCategory.isPublicPersonalEmail(email))) missing.add("Company Email");
         if (industry.isBlank()) missing.add("Industry");
         if (city.isBlank()) missing.add("City");
         if (website.isBlank()) missing.add("Company Website");
@@ -3060,6 +3204,7 @@ public class EventController {
             boolean existingEventParticipant,
             String participantCategory,
             List<String> missingFields,
+            boolean ignoredInvalidValues,
             List<String> warnings) {
     }
 

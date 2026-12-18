@@ -39,7 +39,7 @@ import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
-import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -77,6 +77,9 @@ public class EventController {
 
     @Autowired
     private DatabaseRepository databaseRepository;
+
+    @Autowired
+    private ExcelContactReader excelContacts;
 
     @Autowired
     private DatabaseEmailRepository databaseEmailRepository;
@@ -606,7 +609,7 @@ public class EventController {
         destination = event.getSyncDestination().value();
         if (file == null || file.isEmpty()) return ResponseEntity.badRequest().body(Map.of("message", "Uploaded file is empty"));
         try {
-            EventImportBatch batch = readEventImportDrafts(file, eventParticipantRepository.findByEventId(id), databaseRepository.findAll(), destination);
+            EventImportBatch batch = readEventImportDrafts(file, importParticipants(id), new ImportContacts(), event.getSyncDestination());
             List<ImportValidationRowDraft> drafts = batch.rows();
             Map<String, List<EventImportEmailOwnerInfo>> owners = new LinkedHashMap<>();
             for (ImportValidationRowDraft draft : drafts) registerImportDraftEmails(owners, draft, destination);
@@ -672,12 +675,12 @@ public class EventController {
         boolean participantImport = "participant".equals(destination);
         if (file == null || file.isEmpty()) return ResponseEntity.badRequest().body(Map.of("message", "Uploaded file is empty"));
 
-        List<EventParticipant> existingParticipants = new ArrayList<>(eventParticipantRepository.findByEventId(id));
-        List<Database> allDatabases = new ArrayList<>(databaseRepository.findAll());
+        Map<Long, Long> existingParticipants = importParticipants(id);
+        ImportContacts contacts = new ImportContacts();
         List<ImportValidationRowDraft> drafts;
 
         try {
-            drafts = readEventImportDrafts(file, existingParticipants, allDatabases, destination).rows();
+            drafts = readEventImportDrafts(file, existingParticipants, contacts, event.getSyncDestination()).rows();
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of(
                     "message", "Failed to parse import file: " + e.getMessage()
@@ -706,7 +709,7 @@ public class EventController {
         for (ImportValidationRowDraft draft : drafts) {
             Database database = draft.existingDatabaseId() != null
                     ? databaseRepository.findById(draft.existingDatabaseId()).orElseThrow(() -> new IllegalStateException("Kontak berubah; preview ulang sebelum import"))
-                    : findEventImportDatabase(allDatabases, draft.firstName(), draft.lastName(), draft.companyName(), draft.mobilePhone(), draft.companyEmail(), draft.personalEmail(), participantImport);
+                    : findEventImportDatabase(contacts, draft.firstName(), draft.lastName(), draft.companyName(), draft.mobilePhone(), draft.companyEmail(), draft.personalEmail(), participantImport);
             if (database != null && !DatabaseDestination.isExact(database.getDatabaseDestination(), event.getSyncDestination())) {
                 throw new IllegalStateException("Jenis data kontak berubah; preview ulang sebelum import.");
             }
@@ -798,10 +801,9 @@ public class EventController {
             for (String email : eventImportEmails(draft.companyEmail())) saveImportEmail(database, email, "company", true);
             for (String email : eventImportEmails(draft.personalEmail())) saveImportEmail(database, email, "personal", false);
             }
-            Database savedContact = database;
-            if (allDatabases.stream().noneMatch(existing -> Objects.equals(existing.getId(), savedContact.getId()))) allDatabases.add(database);
-            if (existingParticipants.stream().anyMatch(existing -> existing.getDatabase() != null && Objects.equals(existing.getDatabase().getId(), savedContact.getId()))
-                    || eventParticipantRepository.findByEventIdAndDatabaseId(id, database.getId()).isPresent()) {
+            contacts.include(database);
+            if (existingParticipants.containsKey(database.getId())
+                    || (!isNewContact && eventParticipantRepository.findByEventIdAndDatabaseId(id, database.getId()).isPresent())) {
                 skippedParticipants++;
                 continue;
             }
@@ -815,7 +817,7 @@ public class EventController {
                     .preEventApprovalStatus("pending")
                     .notes("request".equalsIgnoreCase(safe(tab)) ? "[Origin: Request]" : null)
                     .build();
-            existingParticipants.add(eventParticipantRepository.save(participant));
+            existingParticipants.put(database.getId(), eventParticipantRepository.save(participant).getId());
             addedParticipants++;
 
             if (isNewContact) {
@@ -2209,15 +2211,112 @@ public class EventController {
         return sanitized.isBlank() ? "export" : sanitized;
     }
 
+    // Read only the identifying cells before hydrating contacts. Keep the header aliases
+    // in one place so a column reorder cannot change which duplicates we find.
+    private record ContactCells(String first, String last, String mobile, String companyEmail, String personalEmail) {}
+
+    private ContactCells contactCells(Row row, Map<String, Integer> headerMap, boolean hasImportHeader) {
+        return new ContactCells(
+                normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 5, "first name", "firts name", "firstname", "first_name", "nama depan", "name", "nama")),
+                normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 6, "last name", "lastname", "last_name", "nama belakang")),
+                eventPhoneCell(normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 12, "mobile phone", "phone", "no hp", "whatsapp"))),
+                importEmailCell(getImportCell(row, headerMap, hasImportHeader, 13, "company email address", "company email", "email", "email peserta")),
+                importEmailCell(getImportCell(row, headerMap, hasImportHeader, 14, "personal email address", "personal email")));
+    }
+
+    private String importEmailCell(String value) {
+        // Remove list bullets only. A hyphen attached to an address is part of it.
+        return normalizeImportValue(value).replaceAll("(?m)(^|[,;/])\\h*-\\h+(?=[^\\s@,;/]+@)", "$1");
+    }
+
+    private record ImportKeys(String name, Set<String> phones, Set<String> emails) {}
+
+    private ImportKeys rowKeys(ImportValidationRowDraft row) {
+        return new ImportKeys(normalizedEventImportName(row.firstName(), row.lastName()),
+                normalizedEventImportPhones(row.mobilePhone()),
+                new LinkedHashSet<>(eventImportEmails(row.companyEmail(), row.personalEmail())));
+    }
+
+    // A candidate can match several fields. Keep one entry per ID, never pick
+    // the first match by default. The checks below still decide actual ownership.
+    private static final class ImportIndex<T> {
+        private final Map<String, Set<T>> byEmail = new LinkedHashMap<>();
+        private final Map<String, Set<T>> byPhone = new LinkedHashMap<>();
+        private final Map<String, Set<T>> byName = new LinkedHashMap<>();
+        private final Map<Long, Set<T>> byContact = new LinkedHashMap<>();
+
+        void add(ImportKeys keys, Long contactId, T value) {
+            for (String email : keys.emails()) byEmail.computeIfAbsent(email, k -> new LinkedHashSet<>()).add(value);
+            for (String phone : keys.phones()) byPhone.computeIfAbsent(phone, k -> new LinkedHashSet<>()).add(value);
+            if (!keys.name().isBlank()) byName.computeIfAbsent(keys.name(), k -> new LinkedHashSet<>()).add(value);
+            if (contactId != null) byContact.computeIfAbsent(contactId, k -> new LinkedHashSet<>()).add(value);
+        }
+
+        Set<T> related(ImportKeys keys, Long contactId) {
+            Set<T> matches = new LinkedHashSet<>();
+            for (String email : keys.emails()) matches.addAll(byEmail.getOrDefault(email, Set.of()));
+            for (String phone : keys.phones()) matches.addAll(byPhone.getOrDefault(phone, Set.of()));
+            if (!keys.phones().isEmpty()) matches.addAll(byName.getOrDefault(keys.name(), Set.of()));
+            if (contactId != null) matches.addAll(byContact.getOrDefault(contactId, Set.of()));
+            return matches;
+        }
+    }
+
+    private class ImportContacts {
+        final Map<Long, Database> byId = new LinkedHashMap<>();
+        final ImportIndex<Long> index = new ImportIndex<>();
+
+        void include(Database contact) {
+            byId.put(contact.getId(), contact);
+            Set<String> phones = normalizedEventImportPhones(contact.getMobilePhone());
+            phones.addAll(normalizedEventImportPhones(contact.getNormalizedPhone()));
+            Set<String> emails = new LinkedHashSet<>();
+            if (contact.getEmails() != null) for (DatabaseEmail email : contact.getEmails()) {
+                emails.add(safe(email.getEmail()).trim().toLowerCase(Locale.ROOT));
+            }
+            index.add(new ImportKeys(normalizedEventImportName(contact.getFirstName(), contact.getLastName()),
+                    phones, emails), null, contact.getId());
+        }
+    }
+
+    private void loadImportContacts(Sheet sheet, Map<String, Integer> headerMap, boolean header,
+                                    DatabaseDestination destination, ImportContacts contacts) {
+        Set<String> names = new HashSet<>(), emails = new HashSet<>(), phones = new HashSet<>();
+        for (int i = header ? 1 : 0; i <= sheet.getLastRowNum(); i++) {
+            Row row = sheet.getRow(i);
+            if (row == null) continue;
+            ContactCells cells = contactCells(row, headerMap, header);
+            emails.addAll(eventImportEmails(cells.companyEmail(), cells.personalEmail()));
+            var numbers = normalizedEventImportPhones(cleanImportPhone(cells.mobile()));
+            phones.addAll(numbers);
+            if (!numbers.isEmpty()) names.add(normalizedEventImportName(cells.first(), cells.last()));
+        }
+        names.remove("");
+        if (emails.isEmpty() && phones.isEmpty()) return;
+        excelContacts.read(destination, key ->
+                emails.contains(safe(key.email()).trim().toLowerCase(Locale.ROOT))
+                || !names.isEmpty() && names.contains(normalizedEventImportName(key.firstName(), key.lastName()))
+                || !phones.isEmpty() && (!Collections.disjoint(phones, normalizedEventImportPhones(key.mobile()))
+                        || !Collections.disjoint(phones, normalizedEventImportPhones(key.normalized()))))
+                .forEach(contacts::include);
+    }
+
+    private Map<Long, Long> importParticipants(Long eventId) {
+        Map<Long, Long> links = new LinkedHashMap<>();
+        for (var link : eventParticipantRepository.findImportLinks(eventId)) {
+            links.putIfAbsent(link.getDatabaseId(), link.getParticipantId());
+        }
+        return links;
+    }
+
     private EventImportBatch readEventImportDrafts(
-            MultipartFile file,
-            List<EventParticipant> existingParticipants,
-            List<Database> allDatabases, String destination) throws Exception {
-        boolean participantImport = "participant".equals(destination);
+            MultipartFile file, Map<Long, Long> existingParticipants,
+            ImportContacts contacts, DatabaseDestination destination) throws Exception {
+        boolean participantImport = destination == DatabaseDestination.PARTICIPANT;
         List<ImportValidationRowDraft> drafts = new ArrayList<>();
         int blankCount = 0;
 
-        try (InputStream is = file.getInputStream(); Workbook workbook = new XSSFWorkbook(is)) {
+        try (InputStream is = file.getInputStream(); Workbook workbook = WorkbookFactory.create(is)) {
             Sheet sheet = workbook.getSheetAt(0);
             Row headerRow = sheet.getRow(0);
             if (headerRow == null) {
@@ -2226,6 +2325,7 @@ public class EventController {
 
             Map<String, Integer> headerMap = buildHeaderMap(headerRow);
             boolean hasImportHeader = hasAnyHeader(headerMap, "first name", "firts name", "nama", "company name", "company", "company email address", "email peserta", "email", "mobile phone");
+            loadImportContacts(sheet, headerMap, hasImportHeader, destination, contacts);
 
             for (int rowIndex = hasImportHeader ? 1 : 0; rowIndex <= sheet.getLastRowNum(); rowIndex++) {
                 Row row = sheet.getRow(rowIndex);
@@ -2233,22 +2333,24 @@ public class EventController {
                     continue;
                 }
 
-                String firstName = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 5, "first name", "firts name", "firstname", "first_name", "nama depan", "name", "nama"));
-                String lastName = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 6, "last name", "lastname", "last_name", "nama belakang"));
+                ContactCells cells = contactCells(row, headerMap, hasImportHeader);
+                String firstName = cells.first();
+                String lastName = cells.last();
                 String groupName = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 1, "nama group", "group name", "group", "nama group holding", "nama group/holding company", "group holding company", "group/holding company"));
                 String brandName = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 2, "nama brand", "brand name", "brand"));
                 String companyName = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 3, "company name", "companyname", "company", "perusahaan"));
                 if (!participantImport) companyName = cleanCompanyName(companyName);
-                String rawMobilePhone = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 12, "mobile phone", "phone", "no hp", "whatsapp"));
+                String rawMobilePhone = cells.mobile();
                 String mobilePhone = cleanImportPhone(rawMobilePhone);
-                String companyEmail = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 13, "company email address", "company email", "email", "email peserta"));
-                String personalEmail = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 14, "personal email address", "personal email"));
+                String companyEmail = cells.companyEmail();
+                String personalEmail = cells.personalEmail();
                 String salutation = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 4, "salutation"));
                 String position = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 7, "position", "postition", "position level"));
                 String specialityDivision = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 8, "division", "speciality/division", "speciality"));
                 String jobTitle = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 9, "jobtitle", "job title", "jabatan"));
                 String address = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 10, "address", "company address", "alamat"));
                 String rawOfficePhone = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 11, "office phone", "company phone", "telepon kantor"));
+                if (!participantImport) rawOfficePhone = eventPhoneCell(rawOfficePhone);
                 String officePhone = participantImport ? rawOfficePhone : cleanImportPhone(rawOfficePhone);
                 String industry = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 15, "industry", "industri"));
                 String sizeRevenue = normalizeImportValue(getImportCell(row, headerMap, hasImportHeader, 16, "company size (revenue)"));
@@ -2296,7 +2398,7 @@ public class EventController {
                 List<String> warnings = mobilePhone.isBlank() ? List.of("Nomor HP/WhatsApp belum diisi; peserta belum bisa ditelepon.") : List.of();
                 Database existingDatabase = null;
                 try {
-                    existingDatabase = findEventImportDatabase(allDatabases, firstName, lastName, companyName, mobilePhone, companyEmail, personalEmail, participantImport);
+                    existingDatabase = findEventImportDatabase(contacts, firstName, lastName, companyName, mobilePhone, companyEmail, personalEmail, participantImport);
                     if (!rawMobilePhone.isBlank() && isUsableEventImportPhone(rawMobilePhone)) {
                         mobilePhone = mergeEventImportPhones(existingDatabase != null ? existingDatabase.getMobilePhone() : "", rawMobilePhone);
                     }
@@ -2307,9 +2409,7 @@ public class EventController {
                         issues.add("Kontak sudah terdaftar di perusahaan lain; pindahkan perusahaan/cabang melalui Edit kontak sebelum import.");
                     }
                 } catch (IllegalArgumentException conflict) { issues.add(conflict.getMessage()); }
-                Database matched = existingDatabase;
-                EventParticipant existingEventParticipant = existingParticipants.stream().filter(participant -> matched != null
-                        && participant.getDatabase() != null && Objects.equals(participant.getDatabase().getId(), matched.getId())).findFirst().orElse(null);
+                Long participantId = existingDatabase == null ? null : existingParticipants.get(existingDatabase.getId());
 
                 drafts.add(new ImportValidationRowDraft(
                         rowIndex + 1,
@@ -2337,9 +2437,9 @@ public class EventController {
                         website,
                         branchName,
                         existingDatabase != null ? existingDatabase.getId() : null,
-                        existingEventParticipant != null ? existingEventParticipant.getId() : null,
+                        participantId,
                         issues,
-                        existingEventParticipant != null,
+                        participantId != null,
                         category,
                         missingFields,
                         warnings
@@ -2347,35 +2447,38 @@ public class EventController {
             }
         }
 
-        // ponytail: compare unnamed rows within this file directly; index contact keys if imports become large.
-        for (ImportValidationRowDraft draft : drafts) {
-            if (!normalizedEventImportName(draft.firstName(), draft.lastName()).isBlank()) continue;
-            Set<String> candidateNames = new HashSet<>();
-            allDatabases.stream().filter(database -> Objects.equals(database.getId(), draft.existingDatabaseId()))
-                    .map(database -> normalizedEventImportName(database.getFirstName(), database.getLastName()))
-                    .filter(name -> !name.isBlank()).forEach(candidateNames::add);
-            Set<String> addresses = new HashSet<>(eventImportEmails(draft.companyEmail(), draft.personalEmail()));
-            Set<String> phones = normalizedEventImportPhones(draft.mobilePhone());
-            for (ImportValidationRowDraft candidate : drafts) {
-                String name = normalizedEventImportName(candidate.firstName(), candidate.lastName());
-                if (name.isBlank()) continue;
-                boolean emailMatch = eventImportEmails(candidate.companyEmail(), candidate.personalEmail()).stream().anyMatch(addresses::contains);
-                boolean phoneMatch = normalizedEventImportPhones(candidate.mobilePhone()).stream().anyMatch(phones::contains);
-                if (emailMatch || phoneMatch) candidateNames.add(name);
-            }
-            if (candidateNames.size() > 1) draft.issues().add("Identitas peserta cocok dengan beberapa profil di file ini; rapikan duplikat sebelum import.");
-        }
+        List<ImportKeys> keys = drafts.stream().map(this::rowKeys).toList();
+        ImportIndex<Integer> rows = new ImportIndex<>();
+        for (int i = 0; i < drafts.size(); i++) rows.add(keys.get(i), drafts.get(i).existingDatabaseId(), i);
+
         Map<Integer, Integer> repeats = new LinkedHashMap<>();
         for (int first = 0; first < drafts.size(); first++) {
-            for (int second = first + 1; second < drafts.size(); second++) {
-                ImportValidationRowDraft left = drafts.get(first), right = drafts.get(second);
-                String leftName = normalizedEventImportName(left.firstName(), left.lastName());
-                String rightName = normalizedEventImportName(right.firstName(), right.lastName());
-                Set<String> leftPhones = normalizedEventImportPhones(left.mobilePhone());
-                Set<String> rightPhones = normalizedEventImportPhones(right.mobilePhone());
+            ImportValidationRowDraft left = drafts.get(first);
+            ImportKeys leftKeys = keys.get(first);
+            String leftName = leftKeys.name();
+            Set<String> leftPhones = leftKeys.phones();
+            // Preserve Excel row order for repeat chains and issue messages.
+            var related = rows.related(leftKeys, left.existingDatabaseId()).stream().sorted().toList();
+            if (leftName.isBlank()) {
+                Set<String> candidateNames = new HashSet<>();
+                Database matched = contacts.byId.get(left.existingDatabaseId());
+                if (matched != null) candidateNames.add(normalizedEventImportName(matched.getFirstName(), matched.getLastName()));
+                for (int candidate : related) {
+                    ImportKeys other = keys.get(candidate);
+                    if (!Collections.disjoint(leftKeys.emails(), other.emails())
+                            || !Collections.disjoint(leftPhones, other.phones())) candidateNames.add(other.name());
+                }
+                candidateNames.remove("");
+                if (candidateNames.size() > 1) left.issues().add("Identitas peserta cocok dengan beberapa profil di file ini; rapikan duplikat sebelum import.");
+            }
+            for (int second : related) {
+                if (second <= first) continue;
+                ImportValidationRowDraft right = drafts.get(second);
+                ImportKeys rightKeys = keys.get(second);
+                String rightName = rightKeys.name();
+                Set<String> rightPhones = rightKeys.phones();
                 boolean sharedPhone = !Collections.disjoint(leftPhones, rightPhones);
-                boolean sharedEmail = !Collections.disjoint(eventImportEmails(left.companyEmail(), left.personalEmail()),
-                        eventImportEmails(right.companyEmail(), right.personalEmail()));
+                boolean sharedEmail = !Collections.disjoint(leftKeys.emails(), rightKeys.emails());
                 boolean sameExisting = left.existingDatabaseId() != null && Objects.equals(left.existingDatabaseId(), right.existingDatabaseId());
                 String problem = null;
                 if (sharedPhone && !leftName.isBlank() && !rightName.isBlank() && !leftName.equals(rightName)) {
@@ -2411,12 +2514,14 @@ public class EventController {
         return ExcelImportController.splitEmailTokens(String.join(";", values));
     }
 
-    private Database findEventImportDatabase(List<Database> databases, String firstName, String lastName, String companyName,
+    private Database findEventImportDatabase(ImportContacts contacts, String firstName, String lastName, String companyName,
             String phone, String companyEmail, String personalEmail, boolean participantImport) {
         Set<String> addresses = new LinkedHashSet<>(eventImportEmails(companyEmail, personalEmail));
         Set<String> individualAddresses = participantImport ? addresses : new LinkedHashSet<>(eventImportEmails(personalEmail));
         String name = normalizedEventImportName(firstName, lastName);
         Set<String> normalizedPhones = normalizedEventImportPhones(phone);
+        List<Database> databases = contacts.index.related(new ImportKeys(name, normalizedPhones, addresses), null)
+                .stream().sorted().map(contacts.byId::get).toList();
         List<Database> owners = new ArrayList<>();
         List<Database> contactOwners = new ArrayList<>();
         for (Database database : databases) {
@@ -2481,8 +2586,27 @@ public class EventController {
         return buildImportFullName(firstName, lastName).replaceAll("(?U)\\s+", " ").trim();
     }
 
-    private List<String> eventImportPhoneTokens(String value) {
-        return ContactPhone.tokens(value);
+    private static final Pattern EVENT_PHONE_PREFIX = Pattern.compile("^\\(\\+62(?:-(\\d{2,3}))?\\)\\h*([0-9() .\\-]+)$");
+
+    private static String eventPhoneCell(String value) {
+        if (value == null || !value.contains("(+62")) return value;
+        return ContactPhone.tokens(value).stream().map(EventController::unwrapCountryCode)
+                .collect(Collectors.joining(", "));
+    }
+
+    // Office spreadsheets commonly use (+62) 812... and (+62-21) 555...
+    // Never guess which digits to drop for a repeated country code.
+    private static String unwrapCountryCode(String phone) {
+        if (!phone.startsWith("(+62")) return phone;
+        var match = EVENT_PHONE_PREFIX.matcher(phone);
+        if (!match.matches()) return phone;
+        String area = Objects.toString(match.group(1), "");
+        String number = match.group(2);
+        if (area.isEmpty()) {
+            if (number.replaceAll("[^0-9]", "").startsWith("628")) return phone;
+            if (number.startsWith("08")) number = number.substring(1);
+        }
+        return "+62" + area + number;
     }
 
     private boolean isUsableEventImportPhone(String value) {
@@ -2490,11 +2614,11 @@ public class EventController {
     }
 
     private Set<String> normalizedEventImportPhones(String value) {
-        return ContactPhone.normalizedNumbers(value);
+        return ContactPhone.normalizedNumbers(eventPhoneCell(value));
     }
 
     private String mergeEventImportPhones(String existing, String incoming) {
-        return ContactPhone.merge(existing, incoming);
+        return ContactPhone.merge(eventPhoneCell(existing), incoming);
     }
 
     private String normalizeEventImportPhone(String value) {
@@ -2551,10 +2675,10 @@ public class EventController {
                 .map(email -> safe(email.getEmail()).trim().toLowerCase(Locale.ROOT)).filter(email -> !email.isBlank()).collect(Collectors.toSet());
         if ((second.getEmails() == null ? List.<DatabaseEmail>of() : second.getEmails()).stream()
                 .map(email -> safe(email.getEmail()).trim().toLowerCase(Locale.ROOT)).anyMatch(addresses::contains)) return true;
-        Set<String> numbers = normalizedEventImportPhones(first.getMobilePhone());
-        numbers.addAll(normalizedEventImportPhones(first.getNormalizedPhone()));
-        Set<String> secondNumbers = normalizedEventImportPhones(second.getMobilePhone());
-        secondNumbers.addAll(normalizedEventImportPhones(second.getNormalizedPhone()));
+        Set<String> numbers = ContactPhone.normalizedNumbers(first.getMobilePhone());
+        numbers.addAll(ContactPhone.normalizedNumbers(first.getNormalizedPhone()));
+        Set<String> secondNumbers = ContactPhone.normalizedNumbers(second.getMobilePhone());
+        secondNumbers.addAll(ContactPhone.normalizedNumbers(second.getNormalizedPhone()));
         return secondNumbers.stream().anyMatch(numbers::contains);
     }
 
@@ -2843,13 +2967,11 @@ public class EventController {
             String companyEmail,
             String personalEmail,
             int excelRowNumber) {
-        Set<String> emailsInRow = new LinkedHashSet<>();
-        emailsInRow.addAll(eventImportEmails(personalEmail));
-
-        for (String email : emailsInRow) {
+        Set<String> personal = new HashSet<>(eventImportEmails(personalEmail));
+        for (String email : eventImportEmails(companyEmail, personalEmail)) {
             emailOwnersInFile
                     .computeIfAbsent(email, key -> new ArrayList<>())
-                    .add(new EventImportEmailOwnerInfo(rowLabel, fullName, excelRowNumber, email));
+                    .add(new EventImportEmailOwnerInfo(rowLabel, fullName, excelRowNumber, email, personal.contains(email)));
         }
     }
 
@@ -2858,7 +2980,9 @@ public class EventController {
         Map<Integer, List<String>> conflictsByRow = new LinkedHashMap<>();
 
         for (List<EventImportEmailOwnerInfo> owners : emailOwnersInFile.values()) {
-            if (owners.size() < 2) {
+            // Company mailboxes can be shared. If any row claims the address
+            // as personal, preview must catch different owners in either order.
+            if (owners.size() < 2 || owners.stream().noneMatch(EventImportEmailOwnerInfo::personal)) {
                 continue;
             }
             if (owners.stream().map(owner -> owner.fullName().replaceAll("(?U)\\s+", " ").trim())
@@ -2943,7 +3067,8 @@ public class EventController {
             String rowLabel,
             String fullName,
             int excelRowNumber,
-            String email) {
+            String email,
+            boolean personal) {
     }
 
     private enum EventTimingStatus {

@@ -76,6 +76,7 @@ class EventImportDestinationTest {
         ReflectionTestUtils.setField(controller, "companyRepository", companies);
         ReflectionTestUtils.setField(controller, "groupRepository", groups);
         ReflectionTestUtils.setField(controller, "auditLogService", mock(AuditLogService.class));
+        ExcelReaderFixture.install(controller, databases, participants);
     }
 
     @Test void eventTypeIsRequiredAndPreviewDerivesItsDestinationWithoutCreatingAnything() throws Exception {

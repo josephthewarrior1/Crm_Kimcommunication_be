@@ -53,6 +53,7 @@ class EventImportIncompleteTest {
         ReflectionTestUtils.setField(controller,"databaseRepository",databases); ReflectionTestUtils.setField(controller,"databaseEmailRepository",emails);
         ReflectionTestUtils.setField(controller,"eventParticipantRepository",participants); ReflectionTestUtils.setField(controller,"companyRepository",companies);
         ReflectionTestUtils.setField(controller,"groupRepository",groups); ReflectionTestUtils.setField(controller,"auditLogService",mock(AuditLogService.class));
+        ExcelReaderFixture.install(controller, databases, participants);
     }
 
     @Test void incompleteEmailOnlyAndPhoneOnlyRowsImportWithSoftMetadataAndRemainGloballyDirty() throws Exception {
@@ -144,6 +145,24 @@ class EventImportIncompleteTest {
         assertSame(company,old.getCompany());assertSame(branch,old.getBranch());verify(databases,never()).save(any());verify(companies,never()).save(any());
     }
 
+    @Test void sharedEmailAcrossPersonalAndOfficeColumnsMustBeHeldBeforeAnySaveInEitherOrder() throws Exception {
+        String[] headers = {"First Name", "Company Email Address", "Personal Email Address"};
+        String[] office = {"Alya","address@example.org",""};
+        String[] person = {"Bima","","ADDRESS@example.org"};
+        for (boolean reverse : List.of(true,false)) {
+            var upload = workbook(headers, reverse ? person : office, reverse ? office : person);
+            var result = controller.validateEventParticipantsImport(1L,upload,"request","company","test");
+            var summary = (Map<?,?>)((Map<?,?>)result.getBody()).get("summary");
+            assertEquals(2,summary.get("conflictCount"));
+            assertEquals(0,summary.get("validCount"));
+            assertEquals(400,controller.importEventParticipants(1L,upload,"request","company","test").getStatusCode().value());
+            verify(databases,never()).save(any());
+        }
+        var officeOnly = workbook(headers,office,new String[]{"Bima","address@example.org",""});
+        assertEquals(200,controller.importEventParticipants(1L,officeOnly,"request","company","test").getStatusCode().value());
+        assertEquals(2,links.size());
+    }
+
     @Test void sharedOfficeEmailRemainsAllowedButPersonalOwnershipConflictStillBlocks() throws Exception {
         oldContact("Alya","Demo","office@example.org","");
         var office=file(new String[]{"Bima","Demo","office@example.org","",""});
@@ -183,6 +202,29 @@ class EventImportIncompleteTest {
         assertEquals("081287772967, 0811909939, 082112345678",contacts.get(0).getMobilePhone());
         assertEquals("6281287772967",contacts.get(0).getNormalizedPhone());
         assertTrue(addresses.isEmpty());
+    }
+
+    @Test void excelCountryCodeAndBulletFormattingMatchExistingContactsAndKeepDifferentNumbers() throws Exception {
+        var owner = oldContact("Alya","Demo","alya@example.org","081234567890");
+        var upload = workbook(new String[]{"First Name","Last Name","Company Email Address","Mobile Phone","Office Phone","Company Name"},
+                new String[]{"Alya","Demo","- alya@example.org, -other@example.org","(+62) 812-3456-7890, (+62)811909939","(+62-21) 555-8899","Demo"});
+        var preview = previewRow(upload);
+        assertEquals("valid",preview.get("status"));
+        assertEquals(owner.getId(),preview.get("existingDatabaseId"));
+        assertEquals("081234567890, +62811909939",preview.get("mobilePhone"));
+        assertEquals(200,controller.importEventParticipants(1L,upload,"request",null,"test").getStatusCode().value());
+        assertEquals(1,contacts.size());
+        assertEquals("+62215558899",owner.getCompany().getOfficePhone());
+        assertEquals(2,addresses.size());
+        assertEquals("-other@example.org",addresses.get(1).getEmail());
+        assertEquals("duplicate",previewRow(file(new String[]{"Alya","Demo","","(+62) 081234567890",""})).get("status"));
+    }
+
+    @Test void ambiguousNumbersAndBrokenEmailTokensRemainBlocked() throws Exception {
+        for (String number : List.of("(+62)6281234567890","(+62)+6281234567890","(+62)8123456 81234567890","(+62)8","(+62)8123456 (office)")) {
+            assertEquals("error",previewRow(file(new String[]{"Alya","Demo","",number,""})).get("status"));
+        }
+        assertEquals("error",previewRow(file(new String[]{"Alya","Demo","- bad address@example.org","",""})).get("status"));
     }
 
     @Test void invalidMembersAndOverlongMobileOrOfficePhoneListsBlockTheWholeBatch() throws Exception {

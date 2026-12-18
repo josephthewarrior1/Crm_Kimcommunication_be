@@ -14,6 +14,14 @@ public interface EventParticipantRepository extends JpaRepository<EventParticipa
 
     List<EventParticipant> findByEventId(Long eventId);
 
+    interface ImportLink {
+        Long getDatabaseId();
+        Long getParticipantId();
+    }
+
+    @Query("select p.database.id as databaseId, p.id as participantId from EventParticipant p where p.event.id = :eventId order by p.id")
+    List<ImportLink> findImportLinks(@Param("eventId") Long eventId);
+
     interface EventCounts {
         Long getEventId();
         long getRegisteredCount();

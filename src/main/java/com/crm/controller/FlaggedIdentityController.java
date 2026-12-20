@@ -54,38 +54,15 @@ public class FlaggedIdentityController {
 
         // Auto-link any unlinked FlaggedIdentity rows with existing Database contacts by subscriber phone digits or email
         List<FlaggedIdentity> allFlags = flaggedIdentityRepository.findAll();
-        List<Database> allDbs = databaseRepository.findAll();
         boolean updatedAny = false;
-
         for (FlaggedIdentity flag : allFlags) {
-            if (flag.getDatabase() == null && flag.getStatus() != FlagStatus.cleared) {
-                String flagPhoneDigits = suspiciousIdentityService.extractSubscriberDigits(flag.getPhoneUsed());
-                String flagEmail = flag.getEmailUsed() != null ? flag.getEmailUsed().trim().toLowerCase() : "";
-
-                for (Database db : allDbs) {
-                    if (!DatabaseDestination.isExact(db.getDatabaseDestination(), flagScope(flag))) continue;
-                    boolean phoneMatch = false;
-                    if (!flagPhoneDigits.isEmpty() && db.getMobilePhone() != null) {
-                        String dbDigits = suspiciousIdentityService.extractSubscriberDigits(db.getMobilePhone());
-                        if (!dbDigits.isEmpty() && dbDigits.equals(flagPhoneDigits)) {
-                            phoneMatch = true;
-                        }
-                    }
-
-                    boolean emailMatch = false;
-                    if (!flagEmail.isEmpty() && db.getEmails() != null) {
-                        emailMatch = db.getEmails().stream().anyMatch(e -> e.getEmail() != null && e.getEmail().trim().equalsIgnoreCase(flagEmail));
-                    }
-
-                    if (phoneMatch || emailMatch) {
-                        flag.setDatabase(db);
-                        flaggedIdentityRepository.save(flag);
-                        if (flag.getStatus() == FlagStatus.confirmed) db.restrictContact();
-                        updatedAny = true;
-                        break;
-                    }
-                }
-            }
+            if (flag.getDatabase() != null || flag.getStatus() == FlagStatus.cleared) continue;
+            Database match = matchingProfile(flag);
+            if (match == null) continue;
+            flag.setDatabase(match);
+            flaggedIdentityRepository.save(flag);
+            if (flag.getStatus() == FlagStatus.confirmed) match.restrictContact();
+            updatedAny = true;
         }
 
         if (updatedAny) {
@@ -206,31 +183,8 @@ public class FlaggedIdentityController {
             if (linked == null || !DatabaseDestination.isExact(flagScope(linked), selected)) return ResponseEntity.badRequest().body("Linked flag belongs to another database.");
             flaggedIdentity.setLinkedFlag(linked);
         }
-        // Auto-match unlinked database record if database is not set
         if (flaggedIdentity.getDatabase() == null) {
-            String flagPhoneDigits = suspiciousIdentityService.extractSubscriberDigits(flaggedIdentity.getPhoneUsed());
-            String flagEmail = flaggedIdentity.getEmailUsed() != null ? flaggedIdentity.getEmailUsed().trim().toLowerCase() : "";
-
-            for (Database db : databaseRepository.findAll()) {
-                if (!DatabaseDestination.isExact(db.getDatabaseDestination(), selected)) continue;
-                boolean phoneMatch = false;
-                if (!flagPhoneDigits.isEmpty() && db.getMobilePhone() != null) {
-                    String dbDigits = suspiciousIdentityService.extractSubscriberDigits(db.getMobilePhone());
-                    if (!dbDigits.isEmpty() && dbDigits.equals(flagPhoneDigits)) {
-                        phoneMatch = true;
-                    }
-                }
-
-                boolean emailMatch = false;
-                if (!flagEmail.isEmpty() && db.getEmails() != null) {
-                    emailMatch = db.getEmails().stream().anyMatch(e -> e.getEmail() != null && e.getEmail().trim().equalsIgnoreCase(flagEmail));
-                }
-
-                if (phoneMatch || emailMatch) {
-                    flaggedIdentity.setDatabase(db);
-                    break;
-                }
-            }
+            flaggedIdentity.setDatabase(matchingProfile(flaggedIdentity));
         }
 
         // Save FlaggedIdentity
@@ -335,6 +289,18 @@ public class FlaggedIdentityController {
                 && !databaseRepository.hasContactRestriction(contact.getId())) {
             contact.releaseContact();
         }
+    }
+
+    private Database matchingProfile(FlaggedIdentity flag) {
+        DatabaseDestination scope = flagScope(flag);
+        if (scope == DatabaseDestination.BOTH) return null;
+        String phone = suspiciousIdentityService.extractSubscriberDigits(flag.getPhoneUsed());
+        String email = normalize(flag.getEmailUsed());
+        if (phone.isEmpty() && email.isEmpty()) return null;
+        return databaseRepository.firstFlagMatchId(scope.name(), phone, email)
+                .flatMap(databaseRepository::findById)
+                .filter(db -> DatabaseDestination.isExact(db.getDatabaseDestination(), scope))
+                .orElse(null);
     }
 
     private String normalize(String value) {

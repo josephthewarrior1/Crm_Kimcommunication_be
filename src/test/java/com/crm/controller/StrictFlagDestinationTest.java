@@ -34,9 +34,13 @@ class StrictFlagDestinationTest {
         ReflectionTestUtils.setField(controller,"flaggedIdentityRepository",flags);ReflectionTestUtils.setField(controller,"databaseRepository",databases);ReflectionTestUtils.setField(controller,"eventRepository",events);ReflectionTestUtils.setField(controller,"securityHelper",security);ReflectionTestUtils.setField(controller,"suspiciousIdentityService",new SuspiciousIdentityService());
         Database company=profile(1,DatabaseDestination.COMPANY),participant=profile(2,DatabaseDestination.PARTICIPANT);
         Event event=Event.builder().id(10L).syncDestination(DatabaseDestination.PARTICIPANT).build();
-        when(events.findById(10L)).thenReturn(Optional.of(event));when(databases.findAll()).thenReturn(List.of(company,participant));when(databases.findById(2L)).thenReturn(Optional.of(participant));when(flags.save(any())).thenAnswer(call->call.getArgument(0));
+        when(events.findById(10L)).thenReturn(Optional.of(event));
+        when(databases.firstFlagMatchId("PARTICIPANT", "", "same@example.invalid")).thenReturn(Optional.of(2L));
+        when(databases.findById(2L)).thenReturn(Optional.of(participant));when(flags.save(any())).thenAnswer(call->call.getArgument(0));
         FlaggedIdentity request=FlaggedIdentity.builder().event(event).emailUsed("same@example.invalid").status(FlagStatus.confirmed).build();
         assertEquals(200,controller.createFlaggedIdentity(request,"test").getStatusCode().value());assertSame(participant,request.getDatabase());assertFalse(participant.getIsActive());assertTrue(company.getIsActive());
+        verify(databases,never()).findAll();
+        verify(databases,never()).findById(1L);
         verify(databases,never()).save(company);
     }
     private static Database profile(long id,DatabaseDestination kind){return Database.builder().id(id).databaseDestination(kind).isActive(true).emails(List.of(DatabaseEmail.builder().email("same@example.invalid").build())).build();}

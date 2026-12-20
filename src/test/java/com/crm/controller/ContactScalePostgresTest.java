@@ -219,6 +219,14 @@ class ContactScalePostgresTest {
                            true, false, false, now() from generate_series(1,14406) n;
                 analyze databases; analyze database_emails; analyze companies;
                 """);
+        // An unmatched manual flag must not hydrate 12,033 contacts and all their emails.
+        em.clear();
+        assertTrue(databases.firstFlagMatchId("COMPANY", "", "unlisted@example.invalid").isEmpty());
+        assertEquals(12033L, databases.firstFlagMatchId("COMPANY", "81212033", "").orElseThrow());
+        assertEquals(2373L, databases.firstFlagMatchId("COMPANY", "", "user14406@example.org").orElseThrow());
+        assertTrue(databases.firstFlagMatchId("PARTICIPANT", "81212033", "user14406@example.org").isEmpty());
+        assertEquals(0, em.unwrap(Session.class).getStatistics().getEntityCount());
+
         var target = Event.builder().name("Candidate pager").syncDestination(DatabaseDestination.COMPANY).build();
         em.persist(target);
         em.flush();

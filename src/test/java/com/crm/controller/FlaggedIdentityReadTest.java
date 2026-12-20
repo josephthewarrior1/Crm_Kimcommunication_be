@@ -7,6 +7,7 @@ import com.crm.domain.DatabaseEmail;
 import com.crm.domain.FlagReason;
 import com.crm.domain.FlagStatus;
 import com.crm.domain.FlaggedIdentity;
+import com.crm.domain.Role;
 import com.crm.repository.DatabaseRepository;
 import com.crm.repository.FlaggedIdentityRepository;
 import com.crm.service.SecurityHelper;
@@ -43,8 +44,9 @@ class FlaggedIdentityReadTest {
             .databaseDestination(DatabaseDestination.COMPANY)
             .emails(List.of(DatabaseEmail.builder().email("participant@example.invalid").build())).build();
 
+    private final SecurityHelper security = mock(SecurityHelper.class);
+
     @BeforeEach void configure() {
-        var security = mock(SecurityHelper.class);
         when(security.getAuthenticatedUser("actor")).thenReturn(AppUser.builder().id(7L).build());
         ReflectionTestUtils.setField(controller, "securityHelper", security);
         ReflectionTestUtils.setField(controller, "flaggedIdentityRepository", flags);
@@ -103,7 +105,7 @@ class FlaggedIdentityReadTest {
 
     @Test void legacyRootStillLinksAndAppliesConfirmedStatusForAuthorizedCaller() {
         when(flags.findAll()).thenReturn(List.of(confirmed));
-        when(databases.findAll()).thenReturn(List.of(matchingContact));
+        when(databases.firstFlagMatchId("COMPANY", "", "participant@example.invalid")).thenReturn(Optional.of(80L));
         when(databases.findById(80L)).thenReturn(Optional.of(matchingContact));
 
         assertEquals(200, controller.getAllFlaggedIdentities("actor").getStatusCode().value());
@@ -112,6 +114,36 @@ class FlaggedIdentityReadTest {
         assertFalse(matchingContact.getIsActive());
         verify(flags, times(2)).findAll();
         verify(flags).save(confirmed);
-        verify(databases).findAll();
+        verify(databases).firstFlagMatchId("COMPANY", "", "participant@example.invalid");
+        verify(databases).findById(80L);
+        verifyNoMoreInteractions(databases);
+    }
+
+    @Test void manualFlagResolvesOneProfileWithoutLoadingWholeDirectory() {
+        var actor = security.getAuthenticatedUser("actor");
+        when(security.hasAnyRole(actor, Role.ADMIN, Role.MANAGER)).thenReturn(true);
+        var manual = FlaggedIdentity.builder().status(FlagStatus.confirmed)
+                .phoneUsed("+62 812-000").emailUsed("  Participant@EXAMPLE.invalid  ").build();
+        when(flags.save(manual)).thenReturn(manual);
+        when(databases.firstFlagMatchId("COMPANY", "812000", "participant@example.invalid")).thenReturn(Optional.of(80L));
+        when(databases.findById(80L)).thenReturn(Optional.of(matchingContact));
+
+        assertEquals(200, controller.createFlaggedIdentity(manual, "actor").getStatusCode().value());
+        assertSame(matchingContact, manual.getDatabase());
+        assertFalse(matchingContact.getIsActive());
+        verify(databases).firstFlagMatchId("COMPANY", "812000", "participant@example.invalid");
+        verify(databases).findById(80L);
+        verifyNoMoreInteractions(databases);
+    }
+
+    @Test void noProfileLookupWhenThereIsNoIdentifier() {
+        var actor = security.getAuthenticatedUser("actor");
+        when(security.hasAnyRole(actor, Role.ADMIN, Role.MANAGER)).thenReturn(true);
+        var manual = FlaggedIdentity.builder().nameUsed("QA").status(FlagStatus.suspected)
+                .phoneUsed("-").emailUsed(" ").build();
+        when(flags.save(manual)).thenReturn(manual);
+        assertEquals(200, controller.createFlaggedIdentity(manual, "actor").getStatusCode().value());
+        assertNull(manual.getDatabase());
+        verifyNoInteractions(databases);
     }
 }

@@ -20,6 +20,22 @@ public interface DatabaseRepository extends JpaRepository<Database, Long> {
 
     boolean existsByBranchId(Long branchId);
 
+    // Only load the winning profile. Hydrating every contact also fetches every email.
+    // Keep the same subscriber digits as SuspiciousIdentityService.extractSubscriberDigits.
+    @Query(value = """
+            select d.id from databases d
+            where :scope in ('COMPANY', 'PARTICIPANT')
+              and coalesce(d.database_destination, 'COMPANY') = :scope
+              and ((:phone <> '' and regexp_replace(
+                    regexp_replace(d.mobile_phone, '[^0-9]', '', 'g'), '^(62|0)', '') = :phone)
+                or (:email <> '' and d.id in (
+                    select e.database_id from database_emails e where lower(trim(e.email)) = :email)))
+            order by d.id
+            limit 1
+            """, nativeQuery = true)
+    java.util.Optional<Long> firstFlagMatchId(@Param("scope") String scope,
+            @Param("phone") String subscriberDigits, @Param("email") String email);
+
     // Managers may also need to identify a restricted profile that the ordinary directory omits.
     @Query("""
             select d.id from Database d left join d.company c

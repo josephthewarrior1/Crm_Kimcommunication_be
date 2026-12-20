@@ -48,7 +48,7 @@ class CompanyListTest {
         stats.clear();
 
         var page = (Map<?, ?>) controller.getCompaniesList(" fixture ", group.getId(), "tech", "contacts",
-                "desc", 1, 1, "test").getBody();
+                "desc", 1, 1, null, "test").getBody();
         assertThat(page.get("total")).isEqualTo(2);
         assertThat(page.get("totalPages")).isEqualTo(2);
         var row = (Map<?, ?>) ((List<?>) page.get("items")).get(0);
@@ -58,7 +58,7 @@ class CompanyListTest {
         assertThat(stats.getPrepareStatementCount()).isEqualTo(2);
         assertThat(stats.getEntityLoadCount()).isEqualTo(2); // one company and one group
 
-        var next = (Map<?, ?>) controller.getCompaniesList(null, null, null, "contacts", "desc", 2, 1, "test").getBody();
+        var next = (Map<?, ?>) controller.getCompaniesList(null, null, null, "contacts", "desc", 2, 1, null, "test").getBody();
         var inactive = (Map<?, ?>) ((List<?>) next.get("items")).get(0);
         assertThat(inactive.get("id")).isEqualTo(first.getId());
         assertThat(inactive.get("contactCount")).isEqualTo(0L);
@@ -67,5 +67,28 @@ class CompanyListTest {
         assertThat(filters.get("industries")).isEqualTo(List.of("Tech"));
         assertThat(stats.getPrepareStatementCount()).isEqualTo(2);
         assertThat(stats.getEntityStatistics(Company.class.getName()).getLoadCount()).isZero();
+    }
+
+    @Test void initialsKeepCountriesSeparateAndDoNotDuplicateDirectoryHits() {
+        when(security.getAuthenticatedUser("test")).thenReturn(new AppUser());
+        var local = em.persist(Company.builder().name("Hewlett Packard Enterprise Indonesia").industry("Tech").build());
+        var foreign = em.persist(Company.builder().name("Hewlett Packard Enterprise Singapore").industry("Tech").build());
+        var other = em.persist(Company.builder().name("PT Bank Central Asia").industry("Finance").build());
+        em.flush();
+        em.clear();
+        var country = (Map<?, ?>) controller.getCompaniesList(" hPe   Indonesia ", null, null, "id", "asc", 1, 10, null, "test").getBody();
+        assertThat(country.get("total")).isEqualTo(1);
+        var only = (Map<?, ?>) ((List<?>) country.get("items")).get(0);
+        assertThat(only.get("id")).isEqualTo(local.getId());
+        assertThat(only.get("name")).isEqualTo("Hewlett Packard Enterprise Indonesia");
+        var linked = List.of(local.getId(), local.getId(), other.getId(), 80000L);
+        var next = (Map<?, ?>) controller.getCompaniesList("HPE", null, "Tech", "id", "asc", 2, 1, linked, "test").getBody();
+        assertThat(next.get("total")).isEqualTo(2);
+        assertThat(((Map<?, ?>) ((List<?>) next.get("items")).get(0)).get("id")).isEqualTo(foreign.getId());
+        var bank = (Map<?, ?>) controller.getCompaniesList("BCA", null, null, "id", "asc", 1, 10, null, "test").getBody();
+        assertThat(bank.get("total")).isEqualTo(1);
+        var directoryOnly = (Map<?, ?>) controller.getCompaniesList("alternate title", null, null, "id", "asc", 1, 10,
+                List.of(local.getId()), "test").getBody();
+        assertThat(directoryOnly.get("total")).isEqualTo(1);
     }
 }

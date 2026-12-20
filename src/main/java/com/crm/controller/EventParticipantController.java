@@ -102,33 +102,38 @@ public class EventParticipantController {
         if (request.getPreEventApprovalStatus() != null && !isValidConfirmationStatus(request.getPreEventApprovalStatus())) {
             return ResponseEntity.badRequest().body("Invalid preEventApprovalStatus");
         }
-        java.util.List<Long> databasesToProcess = new java.util.ArrayList<>();
+        List<Long> databasesToProcess = new ArrayList<>();
         if (request.getDatabaseIds() != null && !request.getDatabaseIds().isEmpty()) {
             databasesToProcess.addAll(request.getDatabaseIds());
         } else if (request.getDatabaseId() != null) {
             databasesToProcess.add(request.getDatabaseId());
         }
 
-        if (databasesToProcess.isEmpty()) {
+        if (databasesToProcess.isEmpty() || databasesToProcess.contains(null)) {
             return ResponseEntity.badRequest().body("No Database IDs provided");
         }
 
+        // The event is already locked. Read and validate *all* batches before the first insert.
+        List<Long> ids = databasesToProcess.stream().distinct().toList();
+        Map<Long, Database> profiles = new LinkedHashMap<>();
+        Set<Long> existing = new HashSet<>();
+        for (int i = 0; i < ids.size(); i += 500) {
+            List<Long> batch = ids.subList(i, Math.min(i + 500, ids.size()));
+            databaseRepository.findSearchDetailsByIdIn(batch).forEach(db -> profiles.put(db.getId(), db));
+            existing.addAll(eventParticipantRepository.findExistingContactIds(event.getId(), batch));
+        }
         List<Database> selectedDatabases = new ArrayList<>();
-        for (Long databaseId : new java.util.LinkedHashSet<>(databasesToProcess)) {
-            Database database = databaseRepository.findById(databaseId).orElse(null);
+        for (Long databaseId : ids) {
+            Database database = profiles.get(databaseId);
             if (database == null) continue;
             if (!DatabaseDestination.isExact(database.getDatabaseDestination(), event.getSyncDestination())) {
                 return ResponseEntity.status(409).body("Jenis data kontak harus sama dengan jenis data event. Pilih profil dari database tujuan event.");
             }
             if (Boolean.FALSE.equals(database.getIsActive())) return ResponseEntity.badRequest().body("Kontak nonaktif; tinjau profil sebelum menambahkan ke event.");
-            selectedDatabases.add(database);
+            if (!existing.contains(databaseId)) selectedDatabases.add(database);
         }
-        java.util.List<EventParticipant> savedParticipants = new java.util.ArrayList<>();
+        List<EventParticipant> savedParticipants = new ArrayList<>();
         for (Database database : selectedDatabases) {
-            if (eventParticipantRepository.findByEventIdAndDatabaseId(request.getEventId(), database.getId()).isPresent()) {
-                continue;
-            }
-
             EventParticipant eventParticipant = EventParticipant.builder()
                     .event(event)
                     .database(database)
@@ -158,6 +163,10 @@ public class EventParticipantController {
             );
         }
 
+        // The web picker refreshes the event after saving. Avoid returning the entire directory to it.
+        if (request.isSummaryOnly()) {
+            return ResponseEntity.ok(Map.of("added", savedParticipants.size(), "skipped", ids.size() - savedParticipants.size()));
+        }
         return ResponseEntity.ok(savedParticipants);
     }
 
@@ -190,6 +199,8 @@ public class EventParticipantController {
 
         return eventParticipantRepository.findById(id).map(participant -> {
             Map<String, String> beforeValues = captureParticipantState(participant);
+            // Client decisions belong to the event. PIC ownership still applies to staff actions.
+            Set<String> clientHidden = null;
             if (isViewer(currentUser)) {
                 if (!canAccessEvent(currentUser, participant)) {
                     return ResponseEntity.status(403).body("Forbidden: Viewer cannot update this event");
@@ -199,8 +210,11 @@ public class EventParticipantController {
                         timeline, reminderH7, reminderH3, reminderH1, reminderHariH, confirmationStatus, preEventApprovalStatus)) {
                     return ResponseEntity.status(403).body("Forbidden: Viewer can only update confirmation status");
                 }
-            }
-            if (!canUpdateParticipant(currentUser, participant)) {
+                clientHidden = eventColumns.hidden(currentUser.getId(), participant.getEvent().getId());
+                if (clientHidden.contains("approvalStatus")) {
+                    return ResponseEntity.status(403).body("Kolom persetujuan klien tidak aktif untuk event ini.");
+                }
+            } else if (!canUpdateParticipant(currentUser, participant)) {
                 return ResponseEntity.status(403).body("Forbidden: You cannot update another PIC's participant");
             }
             if (confirmationStatus != null && !isValidConfirmationStatus(confirmationStatus)) {
@@ -288,9 +302,8 @@ public class EventParticipantController {
                         "Mengubah peserta '" + participantDisplayName(savedParticipant) + "' di event '" + eventName + "'. Perubahan: " + String.join(", ", changes)
                 );
             }
-            if (isViewer(currentUser)) {
-                var hidden = eventColumns.hidden(currentUser.getId(), savedParticipant.getEvent().getId());
-                return ResponseEntity.ok(eventColumns.visible(savedParticipant, hidden));
+            if (clientHidden != null) {
+                return ResponseEntity.ok(eventColumns.visible(savedParticipant, clientHidden));
             }
             return ResponseEntity.ok(savedParticipant);
         }).orElse(ResponseEntity.notFound().build());
@@ -752,6 +765,7 @@ public class EventParticipantController {
         private Long eventId;
         private Long databaseId;
         private List<Long> databaseIds;
+        private boolean summaryOnly;
         private String participantStatus;
         private String attendanceStatus;
         private String confirmationStatus;

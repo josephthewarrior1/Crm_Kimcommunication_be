@@ -25,6 +25,14 @@ public class EventColumnService {
         return match.find() ? match.group(1).trim() : "";
     }
 
+    static String withPic(String notes, String name) {
+        String text = notes == null ? "" : notes.trim();
+        String tag = "[PIC: " + name + "]";
+        if (text.isEmpty()) return tag;
+        if (extractPic(text).isBlank()) return tag + " " + text;
+        return PIC_PATTERN.matcher(text).replaceAll(java.util.regex.Matcher.quoteReplacement(tag));
+    }
+
     // Withhold ambiguous legacy addresses when either category is hidden.
     public static boolean visibleEmail(String type, boolean corporate, Set<String> hidden) {
         boolean personal = "personal".equalsIgnoreCase(type);

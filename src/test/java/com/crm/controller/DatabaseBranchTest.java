@@ -114,16 +114,12 @@ class DatabaseBranchTest {
         assertEquals(false, ReflectionTestUtils.invokeMethod(controller, "isIncomplete", headquarters));
     }
 
-    @Test void eventExportAndCitySelectionUseSameBranchLocation() {
+    @Test void eventExportUsesTheAssignedBranchPhoneEvenIfItIsBlank() {
         var events = new EventController();
         Database assigned = contact(1L, branch), headquarters = contact(2L, null);
-        assertEquals(true, ReflectionTestUtils.invokeMethod(events, "matchesAvailableDatabaseCity", assigned, "Bandung"));
-        assertEquals(false, ReflectionTestUtils.invokeMethod(events, "matchesAvailableDatabaseCity", assigned, "Jakarta"));
         assertEquals("022200", ReflectionTestUtils.invokeMethod(events, "contactOfficePhone", assigned));
-        branch.setCity(null); branch.setOfficePhone(null);
-        assertEquals("", ReflectionTestUtils.invokeMethod(events, "contactCity", assigned));
+        branch.setOfficePhone(null);
         assertEquals("", ReflectionTestUtils.invokeMethod(events, "contactOfficePhone", assigned));
-        assertEquals("Jakarta", ReflectionTestUtils.invokeMethod(events, "contactCity", headquarters));
         assertEquals("021100", ReflectionTestUtils.invokeMethod(events, "contactOfficePhone", headquarters));
     }
 

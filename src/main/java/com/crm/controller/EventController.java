@@ -35,6 +35,8 @@ import com.crm.service.AuditLogService;
 import com.crm.service.AuditLogService.SyncSource;
 import com.crm.service.SecurityHelper;
 import com.crm.service.EventColumnService;
+import com.crm.service.EventAssignmentService;
+import com.crm.service.EventContactPicker;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.FlushModeType;
 import jakarta.persistence.PersistenceContext;
@@ -79,6 +81,9 @@ public class EventController {
     private EventRepository eventRepository;
 
     @Autowired
+    private EventContactPicker eventContactPicker;
+
+    @Autowired
     private DatabaseRepository databaseRepository;
 
     @Autowired
@@ -115,6 +120,7 @@ public class EventController {
     private SecurityHelper securityHelper;
 
     @Autowired private EventColumnService eventColumns;
+    @Autowired private EventAssignmentService assignments;
 
     private Set<String> hiddenColumns(AppUser user, Long eventId) {
         return isViewer(user) ? eventColumns.hidden(user.getId(), eventId) : Set.of();
@@ -1150,6 +1156,9 @@ public class EventController {
             @RequestParam(required = false) String industry,
             @RequestParam(required = false) String city,
             @RequestParam(required = false) Long invitedEventId,
+            @RequestParam(defaultValue = "false") boolean idsOnly,
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "25") int size,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
@@ -1166,117 +1175,15 @@ public class EventController {
 
         if (!isEventDestination(event.getSyncDestination())) return unclassifiedEvent();
         if (isViewer(currentUser)) return ResponseEntity.status(403).build();
-        List<EventParticipant> allParticipants = eventParticipantRepository.findAll();
-        Set<Long> currentEventDatabaseIds = allParticipants.stream()
-                .filter(participant -> participant.getEvent() != null && Objects.equals(participant.getEvent().getId(), id))
-                .map(participant -> participant.getDatabase() != null ? participant.getDatabase().getId() : null)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toSet());
-
-        Map<Long, List<EventParticipant>> participantsByDatabaseId = allParticipants.stream()
-                .filter(participant -> participant.getDatabase() != null && participant.getDatabase().getId() != null)
-                .collect(Collectors.groupingBy(participant -> participant.getDatabase().getId()));
-
-        List<Event> visibleEvents = getVisibleEvents(currentUser).stream()
-                .filter(visibleEvent -> !Objects.equals(visibleEvent.getId(), id))
-                .sorted(Comparator.comparing(Event::getName, String.CASE_INSENSITIVE_ORDER))
-                .toList();
-        Set<Long> visibleEventIds = visibleEvents.stream().map(Event::getId).collect(Collectors.toSet());
-
-        List<Database> availableDatabases = databaseRepository.findAll().stream()
-                .filter(database -> DatabaseDestination.isExact(database.getDatabaseDestination(), event.getSyncDestination()))
-                .filter(database -> Boolean.TRUE.equals(database.getIsActive()))
-                .filter(database -> !currentEventDatabaseIds.contains(database.getId()))
-                .filter(database -> matchesAvailableDatabaseSearch(database, search))
-                .filter(database -> matchesAvailableDatabaseCompany(database, company))
-                .filter(database -> matchesAvailableDatabasePosition(database, position))
-                .filter(database -> matchesAvailableDatabaseIndustry(database, industry))
-                .filter(database -> matchesAvailableDatabaseCity(database, city))
-                .filter(database -> matchesAvailableDatabaseInvitedEvent(database, invitedEventId, participantsByDatabaseId, visibleEventIds))
-                .sorted(Comparator
-                        .comparing((Database database) -> safe(database.getFirstName()).toLowerCase(Locale.ROOT))
-                        .thenComparing(database -> safe(database.getLastName()).toLowerCase(Locale.ROOT))
-                        .thenComparing(Database::getId))
-                .toList();
-
-        List<Map<String, Object>> items = availableDatabases.stream()
-                .map(database -> {
-                    List<Map<String, Object>> invitedEvents = participantsByDatabaseId
-                            .getOrDefault(database.getId(), List.of())
-                            .stream()
-                            .map(EventParticipant::getEvent)
-                            .filter(Objects::nonNull)
-                            .filter(participantEvent -> !Objects.equals(participantEvent.getId(), id))
-                            .filter(participantEvent -> visibleEventIds.contains(participantEvent.getId()))
-                            .collect(Collectors.toMap(
-                                    Event::getId,
-                                    participantEvent -> participantEvent,
-                                    (left, right) -> left,
-                                    LinkedHashMap::new
-                            ))
-                            .values()
-                            .stream()
-                            .sorted(Comparator.comparing(Event::getName, String.CASE_INSENSITIVE_ORDER))
-                            .map(participantEvent -> Map.<String, Object>of(
-                                    "id", participantEvent.getId(),
-                                    "name", participantEvent.getName()
-                            ))
-                            .toList();
-
-                    return Map.<String, Object>of(
-                            "database", database,
-                            "invitedEvents", invitedEvents
-                    );
-                })
-                .toList();
-
-        List<String> companyOptions = availableDatabases.stream()
-                .map(database -> contactOrganization(database))
-                .filter(value -> !value.isBlank())
-                .distinct()
-                .sorted(String::compareToIgnoreCase)
-                .toList();
-
-        List<String> positionOptions = availableDatabases.stream()
-                .map(database -> database.getPositionLevel() != null ? safe(database.getPositionLevel().getValue()).trim() : "")
-                .filter(value -> !value.isBlank())
-                .distinct()
-                .sorted(String::compareToIgnoreCase)
-                .toList();
-
-        List<String> industryOptions = availableDatabases.stream()
-                .map(database -> contactIndustry(database))
-                .filter(value -> !value.isBlank())
-                .distinct()
-                .sorted(String::compareToIgnoreCase)
-                .toList();
-
-        List<String> cityOptions = availableDatabases.stream()
-                .map(database -> contactCity(database).trim())
-                .filter(value -> !value.isBlank())
-                .distinct()
-                .sorted(String::compareToIgnoreCase)
-                .toList();
-
-        List<Map<String, Object>> invitedEventOptions = visibleEvents.stream()
-                .map(visibleEvent -> Map.<String, Object>of(
-                        "id", visibleEvent.getId(),
-                        "name", visibleEvent.getName()
-                ))
-                .toList();
-
-        return ResponseEntity.ok(Map.of(
-                "eventId", id,
-                "total", items.size(),
-                "items", items,
-                "filterOptions", Map.of(
-                        "companies", companyOptions,
-                        "positions", positionOptions,
-                        "industries", industryOptions,
-                        "cities", cityOptions,
-                        "invitedEvents", invitedEventOptions
-                )
-        ));
+        if (search != null && search.length() > 256) {
+            return ResponseEntity.badRequest().body("Pencarian maksimal 256 karakter.");
+        }
+        var filters = new EventContactPicker.Filters(search, company, position, industry, city, invitedEventId, page, size);
+        List<Event> visible = getVisibleEvents(currentUser);
+        if (idsOnly) {
+            return ResponseEntity.ok(Map.of("ids", eventContactPicker.matchingIds(event, visible, filters)));
+        }
+        return ResponseEntity.ok(eventContactPicker.find(event, visible, filters));
     }
 
     @PostMapping("/{id}/assignments/auto-split")
@@ -1309,29 +1216,17 @@ public class EventController {
         }
 
         String mode = request.getMode() == null ? "all" : request.getMode().trim().toLowerCase(Locale.ROOT);
-        List<EventParticipant> targetParticipants = new ArrayList<>(eventParticipantRepository.findByEventId(id));
-        if ("unassigned".equals(mode)) {
-            targetParticipants = targetParticipants.stream()
-                    .filter(participant -> extractPic(participant.getNotes()).isBlank())
-                    .toList();
-        }
-
-        if (targetParticipants.isEmpty()) {
+        var names = eligibleManagers.stream()
+                .map(manager -> normalizePicName(manager.getFullName(), manager.getUsername()))
+                .toList();
+        int updatedCount = assignments.split(id, names, "unassigned".equals(mode));
+        if (updatedCount == 0) {
             return ResponseEntity.ok(Map.of(
                     "eventId", id,
                     "updatedCount", 0,
                     "managerCount", eligibleManagers.size(),
                     "message", "No participants matched the auto-split criteria"
             ));
-        }
-
-        int updatedCount = 0;
-        for (int i = 0; i < targetParticipants.size(); i++) {
-            EventParticipant participant = targetParticipants.get(i);
-            AppUser manager = eligibleManagers.get(i % eligibleManagers.size());
-            participant.setNotes(setPic(participant.getNotes(), normalizePicName(manager.getFullName(), manager.getUsername())));
-            eventParticipantRepository.save(participant);
-            updatedCount++;
         }
 
         return ResponseEntity.ok(Map.of(
@@ -1669,69 +1564,6 @@ public class EventController {
                 || (event.getEmsEventId() != null && String.valueOf(event.getEmsEventId()).contains(query));
     }
 
-    private boolean matchesAvailableDatabaseSearch(Database database, String search) {
-        if (search == null || search.isBlank()) {
-            return true;
-        }
-
-        String query = search.trim().toLowerCase(Locale.ROOT);
-        String emailText = database.getEmails() != null
-                ? database.getEmails().stream()
-                .map(email -> safe(email.getEmail()).toLowerCase(Locale.ROOT))
-                .collect(Collectors.joining(" "))
-                : "";
-        String combinedText = String.join(" ",
-                safe(database.getFirstName()),
-                safe(database.getLastName()),
-                contactOrganization(database),
-                safe(database.getJobTitle()),
-                emailText,
-                safe(database.getMobilePhone())
-        ).toLowerCase(Locale.ROOT);
-
-        return List.of(query.split("\\s+")).stream()
-                .filter(word -> !word.isBlank())
-                .allMatch(combinedText::contains);
-    }
-
-    private boolean matchesAvailableDatabaseCompany(Database database, String company) {
-        if (company == null || company.isBlank()) {
-            return true;
-        }
-        return contactOrganization(database)
-                .equalsIgnoreCase(company.trim());
-    }
-
-    private boolean matchesAvailableDatabasePosition(Database database, String position) {
-        if (position == null || position.isBlank()) {
-            return true;
-        }
-        return safe(database.getPositionLevel() != null ? database.getPositionLevel().getValue() : null)
-                .equalsIgnoreCase(position.trim());
-    }
-
-    private boolean matchesAvailableDatabaseIndustry(Database database, String industry) {
-        if (industry == null || industry.isBlank()) {
-            return true;
-        }
-        return contactIndustry(database)
-                .equalsIgnoreCase(industry.trim());
-    }
-
-    private boolean matchesAvailableDatabaseCity(Database database, String city) {
-        if (city == null || city.isBlank()) {
-            return true;
-        }
-        return contactCity(database)
-                .equalsIgnoreCase(city.trim());
-    }
-
-    private String contactCity(Database database) {
-        if (database == null) return "";
-        return safe(database.getBranch() != null ? database.getBranch().getCity()
-                : database.getCompany() != null ? database.getCompany().getCity() : null);
-    }
-
     private String contactOrganization(Database database) {
         return database == null ? "" : safe(database.contactOrganization()).trim();
     }
@@ -1747,24 +1579,6 @@ public class EventController {
         if (database.getDatabaseDestination() == DatabaseDestination.PARTICIPANT) return safe(database.getOrganizationOfficePhone());
         return safe(database.getBranch() != null ? database.getBranch().getOfficePhone()
                 : database.getCompany() != null ? database.getCompany().getOfficePhone() : null);
-    }
-
-    private boolean matchesAvailableDatabaseInvitedEvent(
-            Database database,
-            Long invitedEventId,
-            Map<Long, List<EventParticipant>> participantsByDatabaseId,
-            Set<Long> visibleEventIds) {
-        if (invitedEventId == null) {
-            return true;
-        }
-        if (!visibleEventIds.contains(invitedEventId)) {
-            return false;
-        }
-
-        return participantsByDatabaseId.getOrDefault(database.getId(), List.of()).stream()
-                .map(EventParticipant::getEvent)
-                .filter(Objects::nonNull)
-                .anyMatch(event -> Objects.equals(event.getId(), invitedEventId));
     }
 
     private EventTimingStatus getEventTimingStatus(Event event) {
@@ -2152,17 +1966,6 @@ public class EventController {
         }
         String attendance = participant.getAttendanceStatus() != null ? participant.getAttendanceStatus().name().toLowerCase(Locale.ROOT) : "";
         return "attended".equals(attendance) ? "on_location" : "";
-    }
-
-    private String setPic(String notes, String picName) {
-        String cleanNotes = notes == null ? "" : notes.trim();
-        if (cleanNotes.isBlank()) {
-            return "[PIC: " + picName + "]";
-        }
-        if (!extractPic(cleanNotes).isEmpty()) {
-            return cleanNotes.replaceAll("(?i)\\[PIC:\\s*[^\\]]+\\]", "[PIC: " + picName + "]");
-        }
-        return "[PIC: " + picName + "] " + cleanNotes;
     }
 
     private String normalizePicName(String fullName, String username) {

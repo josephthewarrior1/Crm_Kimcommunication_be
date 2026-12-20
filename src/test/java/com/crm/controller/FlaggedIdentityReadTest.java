@@ -11,6 +11,9 @@ import com.crm.repository.DatabaseRepository;
 import com.crm.repository.FlaggedIdentityRepository;
 import com.crm.service.SecurityHelper;
 import com.crm.service.SuspiciousIdentityService;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import com.crm.repository.FlaggedIdentityRepository.StatusCount;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -50,19 +53,24 @@ class FlaggedIdentityReadTest {
     }
 
     @Test void listFiltersPersistedFlagsWithoutLinkingExistingContacts() {
-        var suspected = FlaggedIdentity.builder().id(18L).status(FlagStatus.suspected).build();
-        when(flags.findAll()).thenReturn(List.of(suspected, confirmed));
-        when(databases.findAll()).thenReturn(List.of(matchingContact));
-
+        var page = PageRequest.of(0, 10);
+        when(flags.pageIds("example", "confirmed", "duplicate_email", page))
+                .thenReturn(new PageImpl<>(List.of(confirmed.getId()), page, 1));
+        when(flags.pageDetails(List.of(confirmed.getId()))).thenReturn(List.of(confirmed));
+        when(flags.statusCounts()).thenReturn(List.of(new StatusCount(FlagStatus.suspected, 1),
+                new StatusCount(FlagStatus.confirmed, 1)));
         var response = controller.getFlaggedIdentitiesList("Example", "confirmed", "DUPLICATE_EMAIL", 1, 10, "actor");
 
         assertEquals(200, response.getStatusCode().value());
         var body = (Map<?, ?>) response.getBody();
         assertEquals(List.of(confirmed), body.get("items"));
-        assertEquals(1, body.get("total"));
+        assertEquals(1L, body.get("total"));
+        assertEquals(Map.of("all", 2L, "suspected", 1L, "confirmed", 1L, "cleared", 0L), body.get("counts"));
         assertNull(confirmed.getDatabase());
         assertTrue(matchingContact.getIsActive());
-        verify(flags).findAll();
+        verify(flags).pageIds("example", "confirmed", "duplicate_email", page);
+        verify(flags).pageDetails(List.of(confirmed.getId()));
+        verify(flags).statusCounts();
         verifyNoMoreInteractions(flags);
         verifyNoInteractions(databases);
     }
@@ -88,6 +96,8 @@ class FlaggedIdentityReadTest {
         assertEquals(401, controller.getFlaggedIdentitySnapshot(null).getStatusCode().value());
         assertEquals(401, controller.getFlaggedIdentitiesList(null, null, null, 1, 10, null).getStatusCode().value());
         assertEquals(401, controller.getFlaggedIdentityFilterOptions(null).getStatusCode().value());
+        assertEquals(401, controller.profileChoices("", 1, null).getStatusCode().value());
+        assertEquals(403, controller.profileChoices("", 1, "actor").getStatusCode().value());
         verifyNoInteractions(flags, databases);
     }
 

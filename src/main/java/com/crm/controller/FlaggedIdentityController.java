@@ -14,7 +14,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
-import java.util.Comparator;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.transaction.annotation.Isolation;
+
+import java.util.HashMap;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -101,7 +106,7 @@ public class FlaggedIdentityController {
     }
 
     @GetMapping("/list")
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ResponseEntity<?> getFlaggedIdentitiesList(
             @RequestParam(required = false) String search,
             @RequestParam(required = false) String status,
@@ -117,25 +122,38 @@ public class FlaggedIdentityController {
         int safePage = page == null || page < 1 ? 1 : page;
         int safeSize = size == null || size < 1 ? 10 : Math.min(size, 100);
 
-        List<FlaggedIdentity> filteredFlags = flaggedIdentityRepository.findAll().stream()
-                .filter(flag -> matchesSearch(flag, search))
-                .filter(flag -> matchesStatus(flag, status))
-                .filter(flag -> matchesFlagReason(flag, flagReason))
-                .sorted(Comparator.comparing(FlaggedIdentity::getId, Comparator.reverseOrder()))
-                .toList();
-
-        List<FlaggedIdentity> items = filteredFlags.stream()
-                .skip((long) (safePage - 1) * safeSize)
-                .limit(safeSize)
-                .toList();
-
+        var ids = flaggedIdentityRepository.pageIds(normalize(search), filter(status), filter(flagReason),
+                PageRequest.of(safePage - 1, safeSize));
+        var counts = new HashMap<String, Long>();
+        counts.put("all", 0L);
+        for (FlagStatus choice : FlagStatus.values()) counts.put(choice.name(), 0L);
+        for (var row : flaggedIdentityRepository.statusCounts()) {
+            counts.merge("all", row.amount(), Long::sum);
+            if (row.status() != null) counts.put(row.status().name(), row.amount());
+        }
         return ResponseEntity.ok(Map.of(
-                "items", items,
-                "page", safePage,
-                "size", safeSize,
-                "total", filteredFlags.size(),
-                "totalPages", filteredFlags.isEmpty() ? 1 : (int) Math.ceil((double) filteredFlags.size() / safeSize)
+                "items", ids.isEmpty() ? List.of() : flaggedIdentityRepository.pageDetails(ids.getContent()),
+                "page", safePage, "size", safeSize, "total", ids.getTotalElements(),
+                "totalPages", Math.max(1, ids.getTotalPages()),
+                "counts", counts, "filterOptions", filterOptions()
         ));
+    }
+
+    @GetMapping("/profiles")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public ResponseEntity<?> profileChoices(
+            @RequestParam(defaultValue = "") String search, @RequestParam(defaultValue = "1") int page,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        AppUser user = securityHelper.getAuthenticatedUser(authHeader);
+        if (user == null) return ResponseEntity.status(401).build();
+        if (!securityHelper.hasAnyRole(user, Role.ADMIN, Role.MANAGER)) return ResponseEntity.status(403).build();
+
+        var ids = databaseRepository.searchFlagProfileIds(normalize(search), PageRequest.of(Math.max(1, page) - 1, 25));
+        var contacts = ids.isEmpty() ? Map.<Long, Database>of()
+                : databaseRepository.findSearchDetailsByIdIn(ids.getContent()).stream()
+                        .collect(Collectors.toMap(Database::getId, Function.identity(), (a, b) -> a));
+        return ResponseEntity.ok(Map.of("items", ids.getContent().stream().map(contacts::get).toList(),
+                "page", ids.getNumber() + 1, "totalPages", ids.getTotalPages(), "total", ids.getTotalElements()));
     }
 
     @GetMapping("/filter-options")
@@ -147,10 +165,12 @@ public class FlaggedIdentityController {
             return ResponseEntity.status(401).body("Unauthorized");
         }
 
-        return ResponseEntity.ok(Map.of(
-                "statuses", Arrays.stream(FlagStatus.values()).map(Enum::name).toList(),
-                "flagReasons", Arrays.stream(FlagReason.values()).map(Enum::name).toList()
-        ));
+        return ResponseEntity.ok(filterOptions());
+    }
+
+    private Map<String, List<String>> filterOptions() {
+        return Map.of("statuses", Arrays.stream(FlagStatus.values()).map(Enum::name).toList(),
+                "flagReasons", Arrays.stream(FlagReason.values()).map(Enum::name).toList());
     }
 
     @PostMapping
@@ -317,38 +337,17 @@ public class FlaggedIdentityController {
         }
     }
 
-    private boolean matchesSearch(FlaggedIdentity flag, String search) {
-        if (search == null || search.isBlank()) {
-            return true;
-        }
-        String query = search.trim().toLowerCase(Locale.ROOT);
-        return safe(flag.getNameUsed()).toLowerCase(Locale.ROOT).contains(query)
-                || safe(flag.getEmailUsed()).toLowerCase(Locale.ROOT).contains(query)
-                || safe(flag.getPhoneUsed()).contains(query)
-                || (flag.getFlagReason() != null && flag.getFlagReason().name().toLowerCase(Locale.ROOT).contains(query))
-                || safe(flag.getEvidenceNotes()).toLowerCase(Locale.ROOT).contains(query);
+    private String normalize(String value) {
+        return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
 
-    private boolean matchesStatus(FlaggedIdentity flag, String status) {
-        if (status == null || status.isBlank() || "ALL".equalsIgnoreCase(status)) {
-            return true;
-        }
-        return flag.getStatus() != null && flag.getStatus().name().equalsIgnoreCase(status.trim());
-    }
-
-    private boolean matchesFlagReason(FlaggedIdentity flag, String flagReason) {
-        if (flagReason == null || flagReason.isBlank() || "ALL".equalsIgnoreCase(flagReason)) {
-            return true;
-        }
-        return flag.getFlagReason() != null && flag.getFlagReason().name().equalsIgnoreCase(flagReason.trim());
+    private String filter(String value) {
+        String normalized = normalize(value);
+        return "all".equals(normalized) ? "" : normalized;
     }
 
     private DatabaseDestination flagScope(FlaggedIdentity flag) {
         return DatabaseDestination.effective(flag.getDatabase() != null ? flag.getDatabase().getDatabaseDestination()
                 : flag.getEvent() != null ? flag.getEvent().getSyncDestination() : DatabaseDestination.COMPANY);
-    }
-
-    private String safe(String value) {
-        return value == null ? "" : value;
     }
 }

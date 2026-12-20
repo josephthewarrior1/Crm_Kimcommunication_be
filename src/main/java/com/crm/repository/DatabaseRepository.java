@@ -2,6 +2,8 @@ package com.crm.repository;
 
 import com.crm.domain.Database;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -17,6 +19,18 @@ public interface DatabaseRepository extends JpaRepository<Database, Long> {
     Long lockContact(@Param("id") Long id);
 
     boolean existsByBranchId(Long branchId);
+
+    // Managers may also need to identify a restricted profile that the ordinary directory omits.
+    @Query("""
+            select d.id from Database d left join d.company c
+            where (d.databaseDestination is null or d.databaseDestination <> com.crm.domain.DatabaseDestination.BOTH)
+            and (:query = '' or locate(:query, lower(concat(coalesce(d.firstName, ''), ' ', coalesce(d.lastName, '')))) > 0
+                or locate(:query, lower(c.name)) > 0 or locate(:query, lower(d.institutionName)) > 0
+                or locate(:query, d.mobilePhone) > 0
+                or exists (select 1 from DatabaseEmail e where e.database = d and locate(:query, lower(e.email)) > 0))
+            order by lower(d.firstName), lower(d.lastName), d.id
+            """)
+    Page<Long> searchFlagProfileIds(@Param("query") String query, Pageable pageable);
 
     @Query("""
         select count(d) > 0 from Database d where d.id = :id and (

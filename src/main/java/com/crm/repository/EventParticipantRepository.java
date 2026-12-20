@@ -12,6 +12,9 @@ import java.util.Optional;
 public interface EventParticipantRepository extends JpaRepository<EventParticipant, Long> {
     Optional<EventParticipant> findByEventIdAndDatabaseId(Long eventId, Long databaseId);
 
+    @Query("select p.database.id from EventParticipant p where p.event.id = :eventId and p.database.id in :ids")
+    List<Long> findExistingContactIds(@Param("eventId") Long eventId, @Param("ids") List<Long> ids);
+
     List<EventParticipant> findByEventId(Long eventId);
 
     interface ImportLink {

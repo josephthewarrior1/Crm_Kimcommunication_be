@@ -269,9 +269,39 @@ class EventApprovalRemarksTest {
                 .andExpect(status().isForbidden());
         mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", "decline").header("Authorization", "Bearer test"))
                 .andExpect(status().isForbidden());
-        authenticate(Role.USER, Set.of(1L));
+        authenticate(Role.MANAGER, Set.of(1L));
         rows.get(0).setNotes("[Origin: EMS Sync] [PIC: Other operator]");
         mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", "decline").header("Authorization", "Bearer test"))
+                .andExpect(status().isForbidden());
+        assertEquals("approve", rows.get(0).getConfirmationStatus());
+
+        authenticate(Role.USER, Set.of(1L));
+        for (String otherField : List.of("preEventApprovalStatus", "notes", "participantStatus",
+                "reminderH7", "attendanceStatus", "callStatus")) {
+            mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", "decline")
+                            .param(otherField, "approve").header("Authorization", "Bearer test"))
+                    .andExpect(status().isForbidden());
+        }
+        mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", "typo")
+                        .header("Authorization", "Bearer test"))
+                .andExpect(status().isBadRequest());
+        assertEquals("approve", rows.get(0).getConfirmationStatus());
+
+        for (String source : List.of("[Origin: EMS Sync]", "[Origin: Request]")) {
+            rows.get(0).setNotes(source + " [PIC: Other operator]");
+            for (String decision : List.of("decline", "pending", "approve")) {
+                var result = mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", decision)
+                                .header("Authorization", "Bearer test"))
+                        .andExpect(status().isOk()).andReturn();
+                assertFalse(result.getResponse().getContentAsString().contains("081234567890"));
+                assertEquals(decision, rows.get(0).getConfirmationStatus());
+                assertEquals(source + " [PIC: Other operator]", rows.get(0).getNotes());
+                assertEquals("pending", rows.get(0).getPreEventApprovalStatus());
+            }
+        }
+        doReturn(Set.of("approvalStatus")).when(columns).hidden(7L, 1L);
+        mvc.perform(put("/api/event-participants/1/status").param("confirmationStatus", "decline")
+                        .header("Authorization", "Bearer test"))
                 .andExpect(status().isForbidden());
         assertEquals("approve", rows.get(0).getConfirmationStatus());
     }

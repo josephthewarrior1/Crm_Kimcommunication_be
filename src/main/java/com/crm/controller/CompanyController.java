@@ -17,6 +17,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @RestController
@@ -56,6 +59,7 @@ public class CompanyController {
             @RequestParam(required = false, defaultValue = "asc") String sortOrder,
             @RequestParam(required = false, defaultValue = "1") Integer page,
             @RequestParam(required = false, defaultValue = "10") Integer size,
+            @RequestParam(required = false) List<Long> directoryIds,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
         AppUser currentUser = securityHelper.getAuthenticatedUser(authHeader);
         if (currentUser == null) {
@@ -67,11 +71,17 @@ public class CompanyController {
             comparator = comparator.reversed();
         }
 
+        // Intersect directory hits with the current office's own rows before counting and paging.
+        // A direct match and a directory hit for the same company must appear only once.
+        Set<Long> linked = directoryIds == null || search == null || search.isBlank()
+                ? Set.of() : directoryIds.stream().filter(java.util.Objects::nonNull).collect(Collectors.toSet());
+        Predicate<CompanyListRow> matches = companySearch(search);
         List<CompanyListRow> filtered = companyRepository.findCompanyListRows().stream()
-                .filter(company -> matchesCompanySearch(company, search))
+                .filter(company -> linked.contains(company.id()) || matches.test(company))
                 .filter(company -> groupId == null || groupId.equals(company.groupId()))
                 .filter(company -> matchesText(company.industry(), industry))
-                .sorted(comparator.thenComparing(CompanyListRow::id))
+                .sorted(Comparator.comparing((CompanyListRow row) -> !linked.contains(row.id()))
+                        .thenComparing(comparator).thenComparing(CompanyListRow::id))
                 .toList();
 
         int safePage = page == null || page < 1 ? 1 : page;
@@ -235,13 +245,35 @@ public class CompanyController {
         return ResponseEntity.notFound().build();
     }
 
-    private boolean matchesCompanySearch(CompanyListRow company, String search) {
-        if (search == null || search.isBlank()) return true;
+    private static final Pattern INITIALS = Pattern.compile("([a-z]{3,8})(?:\\s+(.+))?");
+    private static final Pattern WORD_BOUNDARY = Pattern.compile("[\\s.,/\\-]+");
+
+    private Predicate<CompanyListRow> companySearch(String search) {
+        if (search == null || search.isBlank()) return row -> true;
         String query = search.trim().toLowerCase(Locale.ROOT);
-        return safe(company.name()).toLowerCase(Locale.ROOT).contains(query)
-                || safe(company.brandName()).toLowerCase(Locale.ROOT).contains(query)
-                || safe(company.city()).toLowerCase(Locale.ROOT).contains(query)
-                || safe(company.groupName()).toLowerCase(Locale.ROOT).contains(query);
+        var alias = INITIALS.matcher(query);
+        boolean initials = alias.matches();
+        String suffix = initials && alias.group(2) != null ? alias.group(2).replaceAll("\\s+", " ") : "";
+        return company -> {
+            String name = safe(company.name()).toLowerCase(Locale.ROOT);
+            return name.contains(query) || safe(company.brandName()).toLowerCase(Locale.ROOT).contains(query)
+                    || safe(company.city()).toLowerCase(Locale.ROOT).contains(query)
+                    || safe(company.groupName()).toLowerCase(Locale.ROOT).contains(query)
+                    || (initials && matchesInitials(name, alias.group(1), suffix));
+        };
+    }
+
+    // Search only. Never use initials as an identity, an import match or a reason to merge profiles.
+    private static boolean matchesInitials(String name, String initials, String suffix) {
+        String[] words = WORD_BOUNDARY.split(name);
+        if (words.length == 0) return false;
+        int start = words[0].equals("pt") || words[0].equals("cv") ? 1 : 0;
+        int end = start + initials.length();
+        if (words.length < end) return false;
+        for (int i = start; i < end; i++) {
+            if (words[i].isEmpty() || words[i].charAt(0) != initials.charAt(i - start)) return false;
+        }
+        return suffix.isEmpty() || String.join(" ", java.util.Arrays.copyOfRange(words, end, words.length)).startsWith(suffix);
     }
 
     private boolean matchesText(String value, String expected) {

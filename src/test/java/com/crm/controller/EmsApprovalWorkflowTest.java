@@ -241,7 +241,7 @@ class EmsApprovalWorkflowTest {
 
     @Test void addingManualParticipantAllowsCurrentApprovalButCannotSeedAnEmsSnapshot() throws Exception {
         Database database = contact(1);
-        when(databases.findById(1L)).thenReturn(Optional.of(database));
+        when(databases.findSearchDetailsByIdIn(List.of(1L))).thenReturn(List.of(database));
         String created = mvc.perform(post("/api/event-participants").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"eventId\":1,\"databaseId\":1,\"preEventApprovalStatus\":\"approve\"}")
                         .header("Authorization", "Bearer test")).andExpect(status().isOk())

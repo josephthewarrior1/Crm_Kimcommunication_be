@@ -4,6 +4,7 @@ import com.crm.domain.*;
 import com.crm.domain.Database;
 import com.crm.repository.*;
 import com.crm.service.AuditLogService;
+import com.crm.service.EventContactPicker;
 import com.crm.service.SecurityHelper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,6 +49,15 @@ class EventTypeMembershipTest {
             DatabaseEmail address = call.getArgument(0); if (address.getId() == null) address.setId(ids.incrementAndGet()); return address;
         });
         when(databases.findById(anyLong())).thenAnswer(call -> Optional.ofNullable(profiles.get(call.getArgument(0))));
+        when(databases.findSearchDetailsByIdIn(anyList())).thenAnswer(call -> {
+            List<Long> batch = call.getArgument(0);
+            return batch.stream().map(profiles::get).filter(java.util.Objects::nonNull).toList();
+        });
+        when(participants.findExistingContactIds(anyLong(), anyList())).thenAnswer(call -> {
+            List<Long> batch = call.getArgument(1);
+            return links.stream().filter(link -> link.getEvent().getId().equals(call.getArgument(0)))
+                    .map(link -> link.getDatabase().getId()).filter(batch::contains).toList();
+        });
         when(databases.findAll()).thenAnswer(call -> new ArrayList<>(profiles.values()));
         when(participants.findByEventId(anyLong())).thenAnswer(call -> links.stream()
                 .filter(link -> link.getEvent().getId().equals(call.getArgument(0))).toList());
@@ -164,6 +174,28 @@ class EventTypeMembershipTest {
         assertEquals(200, eventsController.setSyncDestination(6L, Map.of("destination", "participant"), "test").getStatusCode().value());
     }
 
+    @Test void invalidLastBatchBlocksTheEntireSelectionAndRepeatedSavesSkipExistingRows() {
+        event(1L, DatabaseDestination.COMPANY);
+        var ids = java.util.stream.LongStream.rangeClosed(1, 501).boxed().toList();
+        ids.forEach(id -> profile(id, DatabaseDestination.COMPANY, "Test"));
+        profiles.get(501L).setIsActive(false);
+        var request = new EventParticipantController.EventParticipantRequest();
+        request.setEventId(1L);
+        request.setDatabaseIds(ids);
+        request.setSummaryOnly(true);
+        assertEquals(400, participantsController.createEventParticipant(request, "test").getStatusCode().value());
+        verify(participants, never()).save(any());
+        assertTrue(links.isEmpty());
+        profiles.get(501L).setIsActive(true);
+        link(1L, profiles.get(5L));
+        assertEquals(Map.of("added", 500, "skipped", 1), participantsController.createEventParticipant(request, "test").getBody());
+        assertEquals(Map.of("added", 0, "skipped", 501), participantsController.createEventParticipant(request, "test").getBody());
+        assertEquals(501, links.size());
+        verify(databases, times(6)).findSearchDetailsByIdIn(anyList());
+        verify(participants, times(6)).findExistingContactIds(eq(1L), anyList());
+        verify(participants, never()).findByEventIdAndDatabaseId(anyLong(), anyLong());
+    }
+
     @Test void manualAndBatchAddsRequireMatchingDestinationAndRejectWholeMixedBatchBeforeWrites() {
         event(1L, DatabaseDestination.COMPANY);
         Database company = profile(1L, DatabaseDestination.COMPANY, "Corporate");
@@ -180,9 +212,12 @@ class EventTypeMembershipTest {
         assertEquals(409, participantsController.createEventParticipant(request, "test").getStatusCode().value());
         assertTrue(links.isEmpty()); assertEquals(DatabaseDestination.BOTH, both.getDatabaseDestination());
         request.setDatabaseIds(List.of(1L, 4L, 1L));
-        assertEquals(200, participantsController.createEventParticipant(request, "test").getStatusCode().value());
+        var saved = participantsController.createEventParticipant(request, "test");
+        assertEquals(200, saved.getStatusCode().value());
+        assertEquals(2, ((List<?>) saved.getBody()).size());
         assertEquals(2, links.size()); assertNull(legacy.getDatabaseDestination());
-        assertEquals(200, participantsController.createEventParticipant(request, "test").getStatusCode().value());
+        request.setSummaryOnly(true);
+        assertEquals(Map.of("added", 0, "skipped", 2), participantsController.createEventParticipant(request, "test").getBody());
         assertEquals(2, links.size());
         event(2L, DatabaseDestination.PARTICIPANT);
         request.setEventId(2L); request.setDatabaseIds(List.of(1L));
@@ -255,21 +290,25 @@ class EventTypeMembershipTest {
         assertEquals("Employer Address", company.getCompany().getAddress());
     }
 
-    @Test void availableContactCandidatesAndTheirFilterOptionsFollowTheStoredEventClassification() {
+    @Test void contactPickerRequiresClassifiedEventAndAnAuthorizedStaffMember() {
         Event event = event(1L, DatabaseDestination.COMPANY);
-        profile(1L, DatabaseDestination.COMPANY, "Corporate Only");
-        profile(2L, DatabaseDestination.PARTICIPANT, "Wrong Destination");
-        profile(3L, DatabaseDestination.BOTH, "Shared");
-        profile(4L, null, "Legacy Company");
-        var response = eventsController.getAvailableDatabasesForEvent(1L, null, null, null, null, null, null, "test");
-        Map<?, ?> body = (Map<?, ?>) response.getBody();
-        assertEquals(2, body.get("total"));
-        assertEquals(Set.of(1L, 4L), ((List<?>) body.get("items")).stream()
-                .map(item -> ((Database) ((Map<?, ?>) item).get("database")).getId()).collect(java.util.stream.Collectors.toSet()));
-        assertFalse(((Map<?, ?>) body.get("filterOptions")).get("companies").toString().contains("Wrong Destination"));
-        event.setSyncDestination(null); clearInvocations(databases);
-        assertEquals(409, eventsController.getAvailableDatabasesForEvent(1L, null, null, null, null, null, null, "test").getStatusCode().value());
-        verifyNoInteractions(databases);
+        var picker = mock(EventContactPicker.class);
+        ReflectionTestUtils.setField(eventsController, "eventContactPicker", picker);
+        var response = eventsController.getAvailableDatabasesForEvent(1L, "test", null, null, null, null, null, false, 2, 25, "test");
+        assertEquals(200, response.getStatusCode().value());
+        verify(picker).find(same(event), eq(List.of(event)),
+                eq(new EventContactPicker.Filters("test", null, null, null, null, null, 2, 25)));
+        clearInvocations(picker);
+        event.setSyncDestination(null);
+        assertEquals(409, eventsController.getAvailableDatabasesForEvent(1L, null, null, null, null, null, null, false, 1, 25, "test").getStatusCode().value());
+        event.setSyncDestination(DatabaseDestination.COMPANY);
+        doReturn(AppUser.builder().id(7L).roles(Set.of(Role.USER)).allowedEventIds(Set.of(1L)).build())
+                .when(security).getAuthenticatedUser("test");
+        assertEquals(403, eventsController.getAvailableDatabasesForEvent(1L, null, null, null, null, null, null, false, 1, 25, "test").getStatusCode().value());
+        assertEquals(403, eventsController.getAvailableDatabasesForEvent(1L, null, null, null, null, null, null, true, 1, 25, "test").getStatusCode().value());
+        verifyNoInteractions(picker);
+        verify(databases, never()).findAll();
+        verify(participants, never()).findAll();
     }
 
     @Test void classifyingTwoLegacyEventsReusesOneParticipantProfileAndKeepsBothAttendanceIds() {
